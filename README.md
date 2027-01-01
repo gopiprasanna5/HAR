@@ -43,14 +43,14 @@ source .venv/bin/activate
 **CPU (default):**
 ```bash
 pip install --upgrade pip
-pip install fastapi uvicorn python-multipart ultralytics lapx onnxruntime opencv-python pandas numpy
+pip install fastapi uvicorn python-multipart ultralytics lapx onnxruntime opencv-python pandas numpy yt-dlp
 ```
 
 **NVIDIA CUDA GPU (optional):**
 Replace `onnxruntime` with `onnxruntime-gpu`:
 ```bash
 pip install --upgrade pip
-pip install fastapi uvicorn python-multipart ultralytics lapx onnxruntime-gpu opencv-python pandas numpy
+pip install fastapi uvicorn python-multipart ultralytics lapx onnxruntime-gpu opencv-python pandas numpy yt-dlp
 ```
 
 ### 4. *(Optional)* Install FFmpeg for inline H.264 video playback
@@ -84,7 +84,7 @@ You should see **`Models Ready`** (green badge) in the top-right header.
 ## Using the Web Interface
 
 - **Video Mode:**
-  - Choose **`1. Built-in (Sample Video)`** (`people-detection.mp4` or `end_to_end_demo.mp4`) or **`2. Own Case (Upload Video)`** (`.mp4`, `.avi`).
+  - Choose **`1. Built-in (Sample Video)`** (`people-detection.mp4` or `end_to_end_demo.mp4`), **`2. Own Case (Upload Video)`** (`.mp4`, `.avi`), or **`3. YouTube URL (Fetch & Process)`** (paste a public `youtube.com` or `youtu.be` link to download up to 720p MP4 and process it locally).
   - Select Stage 2 precision: **ONNX FP32** or **ONNX INT8**.
   - Adjust **Detection Confidence** (default `0.10` for ByteTrack two-stage tracking) and **Max Frames** (default `180`).
   - Click **Run Detection, Tracking & Action Recognition**.

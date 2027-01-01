@@ -29,13 +29,13 @@ source .venv/bin/activate
 **CPU:**
 ```bash
 pip install --upgrade pip
-pip install fastapi uvicorn python-multipart ultralytics lapx onnxruntime opencv-python pandas numpy
+pip install fastapi uvicorn python-multipart ultralytics lapx onnxruntime opencv-python pandas numpy yt-dlp
 ```
 
 **NVIDIA CUDA GPU (optional):**
 ```bash
 pip install --upgrade pip
-pip install fastapi uvicorn python-multipart ultralytics lapx onnxruntime-gpu opencv-python pandas numpy
+pip install fastapi uvicorn python-multipart ultralytics lapx onnxruntime-gpu opencv-python pandas numpy yt-dlp
 ```
 
 ## 4. Start the Web App

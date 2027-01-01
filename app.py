@@ -10,6 +10,7 @@ import base64
 import subprocess
 import time
 import urllib.request
+from urllib.parse import urlparse
 from collections import Counter, deque
 from pathlib import Path
 
@@ -162,6 +163,65 @@ def draw_person(frame, box, xy, cf, tid, label, color=(37, 99, 235)):
     ty = max(th + 8, y1 - 6)
     cv2.rectangle(frame, (x1, ty - th - 6), (x1 + tw + 8, ty + 4), color, -1)
     cv2.putText(frame, text, (x1 + 4, ty - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2, cv2.LINE_AA)
+
+
+YOUTUBE_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "youtu.be",
+    "www.youtu.be",
+    "music.youtube.com",
+}
+
+
+def is_valid_youtube_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url.strip())
+    except Exception:
+        return False
+    return (
+        parsed.scheme in {"http", "https"}
+        and (parsed.hostname or "").lower() in YOUTUBE_HOSTS
+    )
+
+
+def download_youtube_video(url: str) -> tuple[Path, str]:
+    clean_url = url.strip()
+    if not is_valid_youtube_url(clean_url):
+        raise ValueError("Please enter a valid YouTube URL (youtube.com or youtu.be).")
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise RuntimeError("yt-dlp is not installed. Run: pip install yt-dlp") from exc
+
+    ts = int(time.time() * 1000)
+    out_tmpl = str(OUT_VID_DIR / f"yt_{ts}.%(ext)s")
+    ydl_opts = {
+        # Prefer progressive MP4 up to 720p so ffmpeg merging is not required.
+        "format": "best[ext=mp4][height<=720]/best[ext=mp4]/18/best[height<=720]/best",
+        "outtmpl": out_tmpl,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 30,
+        "retries": 2,
+        "max_filesize": 150 * 1024 * 1024,
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(clean_url, download=True)
+            title = str(info.get("title") or "YouTube video")
+            prepared = Path(ydl.prepare_filename(info))
+    except Exception as exc:
+        raise RuntimeError(f"Failed to fetch YouTube video: {exc}") from exc
+
+    if prepared.exists():
+        return prepared, title
+    matches = sorted(OUT_VID_DIR.glob(f"yt_{ts}.*"))
+    if matches:
+        return matches[0], title
+    raise RuntimeError("YouTube download completed, but the video file could not be located.")
 
 
 def reencode_h264(src: Path, dst: Path) -> Path:
@@ -374,12 +434,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <h4 class="section-title"><i class="bi bi-film me-2 text-teal"></i>Multi-Person Video Action Recognition</h4>
         <div class="row g-4">
           <div class="col-lg-5">
-            <!-- Data Source Dropdown: 1. Built-in / 2. Own Case -->
+            <!-- Data Source Dropdown: 1. Built-in / 2. Own Case / 3. YouTube URL -->
             <div class="mb-3">
               <label for="videoSourceMode" class="form-label small fw-semibold text-muted mb-1">Video Source</label>
               <select class="form-select fw-medium" id="videoSourceMode">
                 <option value="builtin" selected>1. Built-in (Sample Video)</option>
                 <option value="own">2. Own Case (Upload Video)</option>
+                <option value="youtube">3. YouTube URL (Fetch &amp; Process)</option>
               </select>
             </div>
 
@@ -397,6 +458,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <div class="fw-semibold mt-1" id="videoFileName">Click or drag &amp; drop your video (.mp4, .avi)</div>
               <div class="small text-muted">Supports multi-person indoor/outdoor footage</div>
               <input type="file" id="videoFile" accept="video/*" class="d-none" />
+            </div>
+
+            <!-- YouTube URL input -->
+            <div class="mb-3 d-none" id="youtubeUrlWrap">
+              <label for="youtubeUrl" class="form-label small fw-semibold text-muted mb-1">YouTube Video URL</label>
+              <div class="input-group">
+                <span class="input-group-text bg-white text-danger"><i class="bi bi-youtube"></i></span>
+                <input type="url" class="form-control" id="youtubeUrl" placeholder="https://www.youtube.com/watch?v=... or https://youtu.be/..." />
+              </div>
+              <div class="form-text small">Fetches a single public video (up to 720p MP4, max 150 MB) and processes it locally.</div>
             </div>
 
             <div class="mb-3">
@@ -564,11 +635,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
       });
     });
 
-    // Video Source Dropdown (1. Built-in / 2. Own Case)
+    // Video Source Dropdown (1. Built-in / 2. Own Case / 3. YouTube URL)
     document.getElementById("videoSourceMode").addEventListener("change", e => {
-      const isBuiltin = e.target.value === "builtin";
-      document.getElementById("builtinVideoWrap").classList.toggle("d-none", !isBuiltin);
-      document.getElementById("videoDropzone").classList.toggle("d-none", isBuiltin);
+      const mode = e.target.value;
+      document.getElementById("builtinVideoWrap").classList.toggle("d-none", mode !== "builtin");
+      document.getElementById("videoDropzone").classList.toggle("d-none", mode !== "own");
+      document.getElementById("youtubeUrlWrap").classList.toggle("d-none", mode !== "youtube");
       document.getElementById("videoAlert").innerHTML = "";
     });
 
@@ -685,6 +757,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
           }
           fd.append("file", fileInput.files[0]);
           fd.append("use_sample", "false");
+        } else if (sourceMode === "youtube") {
+          const ytUrl = document.getElementById("youtubeUrl").value.trim();
+          if (!ytUrl) {
+            throw new Error("Please paste a YouTube video URL.");
+          }
+          btn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Fetching YouTube video &amp; processing...';
+          fd.append("youtube_url", ytUrl);
+          fd.append("use_sample", "false");
         } else {
           fd.append("use_sample", "true");
           fd.append("sample_name", document.getElementById("sampleVideoSelect").value);
@@ -696,6 +776,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         const res = await fetch("/api/predict-video", { method: "POST", body: fd });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Video inference failed");
+
+        if (data.source_title) {
+          const safeTitle = String(data.source_title)
+            .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+          alertBox.innerHTML = `<div class="alert alert-success py-2 small mb-0"><i class="bi bi-check-circle me-1"></i>Processed: <strong>${safeTitle}</strong></div>`;
+        }
 
         document.getElementById("videoOutputBox").innerHTML =
           `<video controls autoplay muted playsinline src="${data.video_url}"></video>`;
@@ -836,15 +922,24 @@ def api_metrics():
 @app.post("/api/predict-video")
 async def predict_video(
     file: UploadFile | None = File(default=None),
+    youtube_url: str = Form(default=""),
     use_sample: str = Form(default="true"),
     sample_name: str = Form(default="people-detection.mp4"),
     precision: str = Form(default="fp32"),
     det_conf: float = Form(default=0.10),
     max_frames: int = Form(default=180),
 ):
+    source_title = ""
     if file is not None and file.filename:
         in_path = OUT_VID_DIR / f"upload_{int(time.time())}_{Path(file.filename).name}"
         in_path.write_bytes(await file.read())
+    elif youtube_url.strip():
+        try:
+            in_path, source_title = download_youtube_video(youtube_url)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
     elif use_sample.lower() == "true":
         if sample_name == "end_to_end_demo.mp4" and (ROOT / "outputs" / "videos" / "end_to_end_demo.mp4").exists():
             in_path = ROOT / "outputs" / "videos" / "end_to_end_demo.mp4"
@@ -853,7 +948,7 @@ async def predict_video(
         else:
             return JSONResponse({"error": "No built-in sample video found."}, status_code=400)
     else:
-        return JSONResponse({"error": "No video uploaded and sample video disabled."}, status_code=400)
+        return JSONResponse({"error": "No video uploaded, YouTube URL missing, and sample video disabled."}, status_code=400)
 
     sess = get_action_session(precision)
     if sess is None:
@@ -929,6 +1024,7 @@ async def predict_video(
     )
     return {
         "video_url": f"/videos/{out_file.name}",
+        "source_title": source_title,
         "frames": n,
         "unique_ids": len(uids),
         "stage1_ms": round(avg_s1, 1),
