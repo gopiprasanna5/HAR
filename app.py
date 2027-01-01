@@ -264,14 +264,30 @@ def reencode_h264(src: Path, dst: Path) -> Path:
         return src
 
 
-def load_table(filename: str, fallback: list[dict]) -> list[dict]:
+def load_table(filename: str) -> list[dict]:
     p = ROOT / "logs" / filename
-    if p.exists():
-        try:
-            return pd.read_csv(p).to_dict(orient="records")
-        except Exception:
-            pass
-    return fallback
+    if not p.exists():
+        return []
+    try:
+        return pd.read_csv(p).to_dict(orient="records")
+    except Exception:
+        return []
+
+
+def load_occlusion_table() -> list[dict]:
+    p = ROOT / "logs" / "phase3_occlusion_ablation.csv"
+    if not p.exists():
+        return []
+    try:
+        df = pd.read_csv(p)
+        pivot = df.pivot(index="Model", columns="Dropout (%)", values="Top-1 Acc (%)")
+        pivot = pivot.reindex(sorted(pivot.columns), axis=1)
+        pivot.columns = [f"{int(c)}% drop" for c in pivot.columns]
+        if "10% drop" in pivot.columns:
+            pivot = pivot.sort_values(by="10% drop", ascending=False)
+        return pivot.reset_index().to_dict(orient="records")
+    except Exception:
+        return []
 
 
 # ---------------------------------------------------------------------------
@@ -508,7 +524,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 </div>
                 <div class="form-check">
                   <input class="form-check-input" type="radio" name="precision" id="precInt8" value="int8" />
-                  <label class="form-check-label small" for="precInt8">ONNX INT8 (Compact, 1.43 MB)</label>
+                  <label class="form-check-label small" for="precInt8">ONNX INT8 (Compact)</label>
                 </div>
               </div>
             </div>
@@ -905,45 +921,14 @@ def api_metrics():
     if demo_out.exists():
         sample_videos.append({"id": "end_to_end_demo.mp4", "label": "end_to_end_demo.mp4 (Saved annotated demo clip)"})
 
-    quant_rows = load_table("phase4_quantization_results.csv", [
-        {"Runtime": "PyTorch FP32", "Size (MB)": 5.39, "Top-1 Acc (%)": 91.57, "Latency (ms)": 6.698, "FPS (Stage 2)": 149.3},
-        {"Runtime": "ONNX Runtime FP32", "Size (MB)": 5.35, "Top-1 Acc (%)": 91.57, "Latency (ms)": 2.445, "FPS (Stage 2)": 408.9},
-        {"Runtime": "ONNX Runtime INT8", "Size (MB)": 1.43, "Top-1 Acc (%)": 89.13, "Latency (ms)": 48.883, "FPS (Stage 2)": 20.5},
-        {"Runtime": "TensorRT FP16", "Size (MB)": 6.64, "Top-1 Acc (%)": 91.57, "Latency (ms)": 0.996, "FPS (Stage 2)": 1003.9},
-    ])
-    for row in quant_rows:
-        rt = str(row.get("Runtime", ""))
-        for tag in (" (Tesla T4)", " (T4 CUDA)", " (CPU)", " (GPU)"):
-            rt = rt.replace(tag, "")
-        row["Runtime"] = rt.strip()
-
     return {
         "models_ready": MODELS_READY,
         "sample_videos": sample_videos,
-        "ml": load_table("phase2_ml_results.csv", [
-            {"Model": "XGBoost", "Top-1 Acc (%)": 82.91, "Macro F1": 0.8248, "Train Time (s)": 5.10, "Latency (ms/win)": 0.0139, "Size (MB)": 5.37},
-            {"Model": "Random Forest", "Top-1 Acc (%)": 82.16, "Macro F1": 0.8173, "Train Time (s)": 24.34, "Latency (ms/win)": 0.0310, "Size (MB)": 51.84},
-            {"Model": "SVM (RBF)", "Top-1 Acc (%)": 81.62, "Macro F1": 0.8115, "Train Time (s)": 4.40, "Latency (ms/win)": 0.6200, "Size (MB)": 4.08},
-        ]),
-        "dl": load_table("phase3_dl_results.csv", [
-            {"Model": "stgcn_attn", "Params (K)": 1327.1, "Top-1 Acc (%)": 91.57, "Macro F1": 0.9142, "Train Time (s)": 275.9, "Checkpoint (MB)": 5.39},
-            {"Model": "stgcn_tam", "Params (K)": 1219.3, "Top-1 Acc (%)": 91.57, "Macro F1": 0.9141, "Train Time (s)": 202.0, "Checkpoint (MB)": 4.95},
-            {"Model": "stgcn_base", "Params (K)": 1192.3, "Top-1 Acc (%)": 91.29, "Macro F1": 0.9115, "Train Time (s)": 180.7, "Checkpoint (MB)": 4.84},
-            {"Model": "stgcn_gat", "Params (K)": 1300.1, "Top-1 Acc (%)": 90.73, "Macro F1": 0.9051, "Train Time (s)": 264.3, "Checkpoint (MB)": 5.27},
-            {"Model": "cnn_bilstm_tam", "Params (K)": 728.1, "Top-1 Acc (%)": 90.07, "Macro F1": 0.8983, "Train Time (s)": 45.9, "Checkpoint (MB)": 2.93},
-        ]),
-        "occ": [
-            {"Model": "cnn_bilstm_tam", "0% drop": 90.07, "10% drop": 70.48, "20% drop": 52.08, "35% drop": 25.96, "50% drop": 18.14},
-            {"Model": "stgcn_attn", "0% drop": 91.57, "10% drop": 57.08, "20% drop": 28.68, "35% drop": 17.86, "50% drop": 16.12},
-            {"Model": "stgcn_gat", "0% drop": 90.73, "10% drop": 52.73, "20% drop": 27.32, "35% drop": 19.17, "50% drop": 16.83},
-            {"Model": "stgcn_tam", "0% drop": 91.57, "10% drop": 51.00, "20% drop": 25.60, "35% drop": 17.27, "50% drop": 16.26},
-            {"Model": "stgcn_base", "0% drop": 91.29, "10% drop": 47.64, "20% drop": 25.96, "35% drop": 17.77, "50% drop": 16.10},
-        ],
-        "quant": quant_rows,
-        "track": load_table("ablation2_tracking_comparison.csv", [
-            {"Tracker": "High-Conf Only (conf>=0.60)", "Frames": 300, "Total Tracked Dets": 185, "Unique IDs": 3, "Avg ms/frame": 15.46, "Avg FPS": 64.7},
-            {"Tracker": "ByteTrack 2-Stage (conf>=0.10)", "Frames": 300, "Total Tracked Dets": 193, "Unique IDs": 3, "Avg ms/frame": 15.05, "Avg FPS": 66.4},
-        ]),
+        "ml": load_table("phase2_ml_results.csv"),
+        "dl": load_table("phase3_dl_results.csv"),
+        "occ": load_occlusion_table(),
+        "quant": load_table("phase4_quantization_results.csv"),
+        "track": load_table("ablation2_tracking_comparison.csv"),
         "plots": plots,
     }
 
