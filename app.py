@@ -198,8 +198,17 @@ def download_youtube_video(url: str) -> tuple[Path, str]:
     ts = int(time.time() * 1000)
     out_tmpl = str(OUT_VID_DIR / f"yt_{ts}.%(ext)s")
     ydl_opts = {
-        # Prefer progressive MP4 up to 720p so ffmpeg merging is not required.
-        "format": "best[ext=mp4][height<=720]/best[ext=mp4]/18/best[height<=720]/best",
+        # Prefer H.264 (avc1) video-only MP4 (handles YouTube Shorts and avoids ffmpeg/AV1 issues).
+        "format": (
+            "bestvideo[ext=mp4][vcodec^=avc1][height<=720]/"
+            "bestvideo[ext=mp4][vcodec^=avc1][width<=720]/"
+            "best[ext=mp4][height<=720]/"
+            "bestvideo[ext=mp4][height<=720]/"
+            "bestvideo[ext=mp4][width<=720]/"
+            "best[ext=mp4]/"
+            "bestvideo/"
+            "best"
+        ),
         "outtmpl": out_tmpl,
         "noplaylist": True,
         "quiet": True,
@@ -467,7 +476,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 <span class="input-group-text bg-white text-danger"><i class="bi bi-youtube"></i></span>
                 <input type="url" class="form-control" id="youtubeUrl" placeholder="https://www.youtube.com/watch?v=... or https://youtu.be/..." />
               </div>
-              <div class="form-text small">Fetches a single public video (up to 720p MP4, max 150 MB) and processes it locally.</div>
+              <div class="form-text small">Fetches a single public video (H.264 MP4, up to 720p, max 150 MB) and processes it locally.</div>
             </div>
 
             <div class="mb-3">
