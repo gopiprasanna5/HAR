@@ -7,6 +7,7 @@ serving a responsive Bootstrap 5 frontend.
 from __future__ import annotations
 
 import base64
+import hashlib
 import shutil
 import subprocess
 import time
@@ -21,6 +22,7 @@ import onnxruntime as ort
 import pandas as pd
 import uvicorn
 from fastapi import FastAPI, File, Form, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -196,8 +198,18 @@ def download_youtube_video(url: str) -> tuple[Path, str]:
     except ImportError as exc:
         raise RuntimeError("yt-dlp is not installed. Run: pip install yt-dlp") from exc
 
-    ts = int(time.time() * 1000)
-    out_tmpl = str(OUT_VID_DIR / f"yt_{ts}.%(ext)s")
+    url_key = hashlib.sha1(clean_url.encode("utf-8")).hexdigest()[:12]
+    cached = sorted(OUT_VID_DIR.glob(f"yt_{url_key}.*"))
+    if cached and cached[0].stat().st_size > 0:
+        try:
+            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True}) as ydl:
+                info = ydl.extract_info(clean_url, download=False)
+                title = str(info.get("title") or "YouTube video")
+        except Exception:
+            title = "YouTube video (cached)"
+        return cached[0], title
+
+    out_tmpl = str(OUT_VID_DIR / f"yt_{url_key}.%(ext)s")
     ydl_opts = {
         # Prefer H.264 (avc1) video-only MP4 (handles YouTube Shorts and avoids ffmpeg/AV1 issues).
         "format": (
@@ -228,7 +240,7 @@ def download_youtube_video(url: str) -> tuple[Path, str]:
 
     if prepared.exists():
         return prepared, title
-    matches = sorted(OUT_VID_DIR.glob(f"yt_{ts}.*"))
+    matches = sorted(OUT_VID_DIR.glob(f"yt_{url_key}.*"))
     if matches:
         return matches[0], title
     raise RuntimeError("YouTube download completed, but the video file could not be located.")
@@ -520,13 +532,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <div class="d-flex gap-3">
                 <div class="form-check">
                   <input class="form-check-input" type="radio" name="precision" id="precFp32" value="fp32" checked />
-                  <label class="form-check-label small" for="precFp32">ONNX FP32 (High Accuracy)</label>
+                  <label class="form-check-label small" for="precFp32">ONNX FP32 (Fastest &amp; Best Accuracy)</label>
                 </div>
                 <div class="form-check">
                   <input class="form-check-input" type="radio" name="precision" id="precInt8" value="int8" />
                   <label class="form-check-label small" for="precInt8">ONNX INT8 (Compact)</label>
                 </div>
               </div>
+            </div>
+
+            <div class="mb-3">
+              <label for="imgszSelect" class="form-label small fw-semibold text-muted mb-1">Detection Speed / Resolution</label>
+              <select class="form-select form-select-sm" id="imgszSelect">
+                <option value="320" selected>Fast — 320px (Recommended for CPU)</option>
+                <option value="416">Balanced — 416px</option>
+                <option value="640">High Detail — 640px (Slow on CPU)</option>
+              </select>
             </div>
 
             <div class="mb-3">
@@ -538,9 +559,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
             <div class="mb-4">
               <div class="d-flex justify-content-between small fw-semibold text-muted">
-                <span>Max Frames to Process</span><span id="maxFramesVal">180</span>
+                <span>Max Frames to Process</span><span id="maxFramesVal">120</span>
               </div>
-              <input type="range" class="form-range" id="maxFrames" min="30" max="450" step="30" value="180" />
+              <input type="range" class="form-range" id="maxFrames" min="30" max="450" step="30" value="120" />
             </div>
 
             <button class="btn btn-run w-100" id="runVideoBtn" onclick="runVideoInference()">
@@ -815,6 +836,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           fd.append("sample_name", document.getElementById("sampleVideoSelect").value);
         }
         fd.append("precision", document.querySelector('input[name="precision"]:checked').value);
+        fd.append("imgsz", document.getElementById("imgszSelect").value);
         fd.append("det_conf", document.getElementById("vidConf").value);
         fd.append("max_frames", document.getElementById("maxFrames").value);
 
@@ -933,47 +955,27 @@ def api_metrics():
     }
 
 
-@app.post("/api/predict-video")
-async def predict_video(
-    file: UploadFile | None = File(default=None),
-    youtube_url: str = Form(default=""),
-    use_sample: str = Form(default="true"),
-    sample_name: str = Form(default="people-detection.mp4"),
-    precision: str = Form(default="fp32"),
-    det_conf: float = Form(default=0.10),
-    max_frames: int = Form(default=180),
-):
-    source_title = ""
-    if file is not None and file.filename:
-        in_path = OUT_VID_DIR / f"upload_{int(time.time())}_{Path(file.filename).name}"
-        in_path.write_bytes(await file.read())
-    elif youtube_url.strip():
-        try:
-            in_path, source_title = download_youtube_video(youtube_url)
-        except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        except RuntimeError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
-    elif use_sample.lower() == "true":
-        if sample_name == "end_to_end_demo.mp4" and (ROOT / "outputs" / "videos" / "end_to_end_demo.mp4").exists():
-            in_path = ROOT / "outputs" / "videos" / "end_to_end_demo.mp4"
-        elif SAMPLE_VIDEO_PATH.exists():
-            in_path = SAMPLE_VIDEO_PATH
-        else:
-            return JSONResponse({"error": "No built-in sample video found."}, status_code=400)
-    else:
-        return JSONResponse({"error": "No video uploaded, YouTube URL missing, and sample video disabled."}, status_code=400)
-
+def _run_video_pipeline(
+    in_path: Path,
+    source_title: str,
+    precision: str,
+    det_conf: float,
+    max_frames: int,
+    imgsz: int,
+    action_stride: int = 5,
+) -> tuple[dict, int]:
     sess = get_action_session(precision)
     if sess is None:
-        return JSONResponse({"error": "ST-GCN ONNX model missing in models/export/."}, status_code=500)
+        return {"error": "ST-GCN ONNX model missing in models/export/."}, 500
     in_name = sess.get_inputs()[0].name
     pose = get_pose_model()
-    pose.predictor = None
+    if getattr(pose, "predictor", None) is not None and getattr(pose.predictor, "trackers", None):
+        for trk in pose.predictor.trackers:
+            trk.reset()
 
     cap = cv2.VideoCapture(str(in_path))
     if not cap.isOpened():
-        return JSONResponse({"error": "Failed to decode video file."}, status_code=400)
+        return {"error": "Failed to decode video file."}, 400
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     ts = int(time.time() * 1000)
@@ -981,19 +983,24 @@ async def predict_video(
     final_mp4 = OUT_VID_DIR / f"out_{ts}.mp4"
     writer = cv2.VideoWriter(str(raw_mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
 
-    buf_xy, buf_sc, last_lbl = {}, {}, {}
+    buf_xy, buf_sc, last_lbl, last_cls = {}, {}, {}, {}
     counts: Counter = Counter()
     uids: set[int] = set()
     s1_ms, all_ms = [], []
     n = 0
     limit = max(30, min(600, int(max_frames)))
+    infer_sz = max(256, min(640, int(imgsz)))
+    stride = max(1, int(action_stride))
 
     while cap.isOpened() and n < limit:
         ret, frame = cap.read()
         if not ret:
             break
         t0 = time.perf_counter()
-        res = pose.track(frame, persist=True, tracker="bytetrack.yaml", conf=float(det_conf), iou=0.5, verbose=False)[0]
+        res = pose.track(
+            frame, persist=True, tracker="bytetrack.yaml",
+            imgsz=infer_sz, conf=float(det_conf), iou=0.5, verbose=False,
+        )[0]
         s1_ms.append((time.perf_counter() - t0) * 1000.0)
         if res.boxes is not None and res.boxes.id is not None and res.keypoints is not None:
             for tid, box, xy, cf in zip(
@@ -1007,14 +1014,16 @@ async def predict_video(
                 buf_xy.setdefault(tid, deque(maxlen=WIN_SIZE)).append(xy)
                 buf_sc.setdefault(tid, deque(maxlen=WIN_SIZE)).append(cf)
                 if len(buf_xy[tid]) == WIN_SIZE:
-                    ten = preprocess_window(np.stack(buf_xy[tid]), np.stack(buf_sc[tid]))
-                    lg = sess.run(None, {in_name: ten})[0][0]
-                    pr = np.exp(lg - lg.max())
-                    pr /= pr.sum()
-                    c = int(pr.argmax())
-                    cname = CLASS_NAMES[c]
-                    last_lbl[tid] = f"{cname} ({pr[c]*100:.0f}%)"
-                    counts[cname] += 1
+                    if tid not in last_lbl or (n % stride == 0):
+                        ten = preprocess_window(np.stack(buf_xy[tid]), np.stack(buf_sc[tid]))
+                        lg = sess.run(None, {in_name: ten})[0][0]
+                        pr = np.exp(lg - lg.max())
+                        pr /= pr.sum()
+                        c = int(pr.argmax())
+                        cname = CLASS_NAMES[c]
+                        last_cls[tid] = cname
+                        last_lbl[tid] = f"{cname} ({pr[c]*100:.0f}%)"
+                    counts[last_cls[tid]] += 1
                 lbl = last_lbl.get(tid, "Collecting 30f...")
                 col = (220, 38, 38) if any(k in lbl for k in ("Falling", "Punching", "Kicking")) else (37, 99, 235)
                 draw_person(frame, box, xy, cf, tid, lbl, col)
@@ -1028,6 +1037,11 @@ async def predict_video(
     cap.release()
     writer.release()
     out_file = reencode_h264(raw_mp4, final_mp4)
+    if out_file != raw_mp4 and raw_mp4.exists():
+        try:
+            raw_mp4.unlink()
+        except OSError:
+            pass
     avg_s1 = float(np.mean(s1_ms)) if s1_ms else 0.0
     avg_all = float(np.mean(all_ms)) if all_ms else 0.0
     total_preds = sum(counts.values())
@@ -1044,7 +1058,47 @@ async def predict_video(
         "stage1_ms": round(avg_s1, 1),
         "fps": round(1000.0 / max(avg_all, 1e-3), 1),
         "actions": actions,
-    }
+    }, 200
+
+
+@app.post("/api/predict-video")
+async def predict_video(
+    file: UploadFile | None = File(default=None),
+    youtube_url: str = Form(default=""),
+    use_sample: str = Form(default="true"),
+    sample_name: str = Form(default="people-detection.mp4"),
+    precision: str = Form(default="fp32"),
+    det_conf: float = Form(default=0.10),
+    max_frames: int = Form(default=120),
+    imgsz: int = Form(default=320),
+):
+    source_title = ""
+    if file is not None and file.filename:
+        in_path = OUT_VID_DIR / f"upload_{int(time.time())}_{Path(file.filename).name}"
+        in_path.write_bytes(await file.read())
+    elif youtube_url.strip():
+        try:
+            in_path, source_title = await run_in_threadpool(download_youtube_video, youtube_url)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+    elif use_sample.lower() == "true":
+        if sample_name == "end_to_end_demo.mp4" and (ROOT / "outputs" / "videos" / "end_to_end_demo.mp4").exists():
+            in_path = ROOT / "outputs" / "videos" / "end_to_end_demo.mp4"
+        elif SAMPLE_VIDEO_PATH.exists():
+            in_path = SAMPLE_VIDEO_PATH
+        else:
+            return JSONResponse({"error": "No built-in sample video found."}, status_code=400)
+    else:
+        return JSONResponse({"error": "No video uploaded, YouTube URL missing, and sample video disabled."}, status_code=400)
+
+    payload, status = await run_in_threadpool(
+        _run_video_pipeline, in_path, source_title, precision, det_conf, max_frames, imgsz,
+    )
+    if status != 200:
+        return JSONResponse(payload, status_code=status)
+    return payload
 
 
 @app.post("/api/predict-image")
