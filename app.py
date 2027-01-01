@@ -673,7 +673,42 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
 
         <h6 class="fw-bold text-secondary mb-2">Per-Person Track Summary (This Video)</h6>
-        <div class="table-responsive" id="liveTrackTableWrap"></div>
+        <div class="table-responsive mb-4" id="liveTrackTableWrap"></div>
+
+        <!-- LIVE MODEL & ABLATION COMPARISONS ON THIS EXACT VIDEO -->
+        <div class="border-top pt-4 mt-2">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+            <h5 class="section-title mb-0"><i class="bi bi-sliders2 me-2"></i>Live Comparisons on This Video</h5>
+            <span class="badge bg-primary-subtle text-primary border border-primary-subtle">Computed live from your uploaded/YouTube video</span>
+          </div>
+          <div class="row g-4">
+            <div class="col-lg-6">
+              <div class="border rounded p-3 h-100 bg-white">
+                <h6 class="fw-bold text-secondary mb-2">Quantization Comparison (ONNX FP32 vs INT8)</h6>
+                <div style="height:190px;" class="mb-3"><canvas id="liveQuantChart"></canvas></div>
+                <div class="table-responsive" id="liveQuantTableWrap"></div>
+              </div>
+            </div>
+            <div class="col-lg-6">
+              <div class="border rounded p-3 h-100 bg-white">
+                <h6 class="fw-bold text-secondary mb-2">Tracking Comparison (High-Conf vs ByteTrack 2-Stage)</h6>
+                <div style="height:190px;" class="mb-3"><canvas id="liveTrackCompChart"></canvas></div>
+                <div class="table-responsive" id="liveTrackCompTableWrap"></div>
+              </div>
+            </div>
+            <div class="col-12">
+              <div class="border rounded p-3 bg-white">
+                <h6 class="fw-bold text-secondary mb-2">Live Occlusion Robustness (Keypoint Dropout 0%&ndash;50% on This Video)</h6>
+                <div style="height:220px;" class="mb-3"><canvas id="liveOccChart"></canvas></div>
+                <div class="table-responsive" id="liveOccTableWrap"></div>
+              </div>
+            </div>
+          </div>
+          <div class="small text-muted mt-3">
+            <i class="bi bi-info-circle me-1"></i>
+            Note: <strong>Top-1 Accuracy</strong>, <strong>Macro F1</strong>, and <strong>Confusion Matrices</strong> require ground-truth labels and therefore apply only to the labelled NTU-60 dataset (available in the collapsed summary below).
+          </div>
+        </div>
       </div>
     </section>
 
@@ -837,6 +872,98 @@ HTML_PAGE = r"""<!DOCTYPE html>
       });
 
       renderTable("liveTrackTableWrap", data.per_track || []);
+
+      // Live Quantization Comparison (FP32 vs INT8 on this video)
+      const qRows = data.runtime_compare || [];
+      renderTable("liveQuantTableWrap", qRows);
+      setChart("liveQuantChart", {
+        type: "bar",
+        data: {
+          labels: qRows.map(r => r["Runtime"]),
+          datasets: [{
+            label: "Latency (ms/window)",
+            data: qRows.map(r => r["Latency (ms/win)"]),
+            backgroundColor: ["#0f766e", "#d97706"],
+            borderRadius: 6,
+          }],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { display: false } },
+          scales: { y: { beginAtZero: true, title: { display: true, text: "ms / window" } } },
+        },
+      });
+
+      // Live Tracking Comparison (High-Conf vs ByteTrack 2-Stage on this video)
+      const tRows = data.tracking_compare || [];
+      renderTable("liveTrackCompTableWrap", tRows);
+      setChart("liveTrackCompChart", {
+        type: "bar",
+        data: {
+          labels: tRows.map(r => r["Mode"]),
+          datasets: [{
+            label: "Tracked Detections",
+            data: tRows.map(r => r["Tracked Detections"]),
+            backgroundColor: ["#64748b", "#2563eb"],
+            borderRadius: 6,
+          }],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { display: false } },
+          scales: { y: { beginAtZero: true, ticks: { precision: 0 } } },
+        },
+      });
+
+      // Live Occlusion Robustness (0% - 50% keypoint dropout on this video)
+      const oRows = data.occlusion_compare || [];
+      renderTable("liveOccTableWrap", oRows);
+      setChart("liveOccChart", {
+        type: "line",
+        data: {
+          labels: oRows.map(r => `${r["Dropout (%)"]}%`),
+          datasets: [
+            {
+              label: "FP32 Consistency (%)",
+              data: oRows.map(r => r["FP32 Consistency (%)"]),
+              borderColor: "#0f766e",
+              backgroundColor: "rgba(15,118,110,0.08)",
+              tension: 0.25,
+            },
+            {
+              label: "INT8 Consistency (%)",
+              data: oRows.map(r => r["INT8 Consistency (%)"]),
+              borderColor: "#d97706",
+              backgroundColor: "rgba(217,119,6,0.08)",
+              tension: 0.25,
+            },
+            {
+              label: "FP32 Avg Conf (%)",
+              data: oRows.map(r => r["FP32 Avg Conf (%)"]),
+              borderColor: "#2563eb",
+              borderDash: [5, 4],
+              tension: 0.25,
+            },
+            {
+              label: "INT8 Avg Conf (%)",
+              data: oRows.map(r => r["INT8 Avg Conf (%)"]),
+              borderColor: "#dc2626",
+              borderDash: [5, 4],
+              tension: 0.25,
+            },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            y: { beginAtZero: true, max: 100, title: { display: true, text: "%" } },
+            x: { title: { display: true, text: "Keypoint Dropout (%)" } },
+          },
+        },
+      });
     }
     // Radio mode toggle
     document.querySelectorAll('input[name="inputMode"]').forEach(el => {
@@ -1123,6 +1250,121 @@ def api_metrics():
     }
 
 
+def _softmax_pred(logits: np.ndarray) -> tuple[int, float]:
+    pr = np.exp(logits - logits.max())
+    pr /= pr.sum()
+    c = int(pr.argmax())
+    return c, float(pr[c])
+
+
+def run_live_comparisons(
+    windows: list[np.ndarray],
+    n_frames: int,
+    det_conf: float,
+    hc_dets: int,
+    total_dets: int,
+    hc_ids: int,
+    all_ids: int,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    # 1. Live Stage 1 tracking comparison on this exact video
+    tracking_compare = [
+        {
+            "Mode": "High-Conf Only (conf>=0.60)",
+            "Frames": n_frames,
+            "Tracked Detections": int(hc_dets),
+            "Unique IDs": int(hc_ids),
+            "Share (%)": round(100.0 * hc_dets / max(total_dets, 1), 1) if total_dets else 0.0,
+        },
+        {
+            "Mode": f"ByteTrack 2-Stage (conf>={float(det_conf):.2f})",
+            "Frames": n_frames,
+            "Tracked Detections": int(total_dets),
+            "Unique IDs": int(all_ids),
+            "Share (%)": 100.0 if total_dets else 0.0,
+        },
+    ]
+
+    if not windows:
+        return [], [], tracking_compare
+
+    # Cap sampled windows for snappy CPU response
+    if len(windows) > 10:
+        idxs = np.linspace(0, len(windows) - 1, 10, dtype=int)
+        sample_wins = [windows[i] for i in idxs]
+    else:
+        sample_wins = windows
+
+    sessions = {}
+    for key, fname in (("fp32", "stgcn_attn_fp32.onnx"), ("int8", "stgcn_attn_int8.onnx")):
+        s = get_action_session(key)
+        p = ROOT / "models" / "export" / fname
+        if s is not None and p.exists():
+            sessions[key] = (s, s.get_inputs()[0].name, round(p.stat().st_size / (1024 * 1024), 2))
+
+    # 2. Live Quantization / Runtime comparison (FP32 vs INT8)
+    base_preds: dict[str, list[int]] = {}
+    runtime_compare = []
+    for key, label in (("fp32", "ONNX Runtime FP32"), ("int8", "ONNX Runtime INT8")):
+        if key not in sessions:
+            continue
+        s, in_name, size_mb = sessions[key]
+        lat_list, cls_list, conf_list = [], [], []
+        for w in sample_wins:
+            t0 = time.perf_counter()
+            lg = s.run(None, {in_name: w})[0][0]
+            lat_list.append((time.perf_counter() - t0) * 1000.0)
+            c, cf = _softmax_pred(lg)
+            cls_list.append(c)
+            conf_list.append(cf)
+        base_preds[key] = cls_list
+        avg_lat = float(np.mean(lat_list)) if lat_list else 0.0
+        top_c = Counter(cls_list).most_common(1)[0][0]
+        if "fp32" in base_preds:
+            agree = 100.0 * sum(a == b for a, b in zip(cls_list, base_preds["fp32"])) / len(cls_list)
+        else:
+            agree = 100.0
+        runtime_compare.append({
+            "Runtime": label,
+            "Size (MB)": size_mb,
+            "Latency (ms/win)": round(avg_lat, 2),
+            "Stage 2 FPS": round(1000.0 / max(avg_lat, 1e-3), 1),
+            "Top Action": CLASS_NAMES[top_c],
+            "Avg Conf (%)": round(float(np.mean(conf_list)) * 100.0, 1),
+            "Agree vs FP32 (%)": round(agree, 1),
+        })
+
+    # 3. Live Occlusion Robustness (0% - 50% keypoint dropout on this video)
+    rng = np.random.default_rng(42)
+    occlusion_compare = []
+    for drop_pct in (0, 10, 20, 35, 50):
+        drop_p = drop_pct / 100.0
+        if drop_p == 0.0:
+            dropped = sample_wins
+        else:
+            dropped = []
+            for w in sample_wins:
+                mask = (rng.random(w.shape[2:]) >= drop_p).astype(np.float32)  # (T, V)
+                dropped.append(w * mask[None, None, :, :])
+        row: dict[str, float | int] = {"Dropout (%)": drop_pct}
+        for key, prefix in (("fp32", "FP32"), ("int8", "INT8")):
+            if key not in sessions:
+                continue
+            s, in_name, _ = sessions[key]
+            ref = base_preds[key]
+            preds, confs = [], []
+            for w in dropped:
+                lg = s.run(None, {in_name: w})[0][0]
+                c, cf = _softmax_pred(lg)
+                preds.append(c)
+                confs.append(cf)
+            cons = 100.0 * sum(a == b for a, b in zip(preds, ref)) / len(ref)
+            row[f"{prefix} Consistency (%)"] = round(cons, 1)
+            row[f"{prefix} Avg Conf (%)"] = round(float(np.mean(confs)) * 100.0, 1)
+        occlusion_compare.append(row)
+
+    return runtime_compare, occlusion_compare, tracking_compare
+
+
 def _run_video_pipeline(
     in_path: Path,
     source_title: str,
@@ -1155,9 +1397,13 @@ def _run_video_pipeline(
     track_frames: Counter = Counter()
     track_actions: dict[int, Counter] = {}
     track_confs: dict[int, list[float]] = {}
+    sample_windows: list[np.ndarray] = []
     timeline: list[dict] = []
     counts: Counter = Counter()
     uids: set[int] = set()
+    hc_uids: set[int] = set()
+    hc_dets = 0
+    total_dets = 0
     s1_ms, all_ms = [], []
     n = 0
     limit = max(30, min(600, int(max_frames)))
@@ -1177,29 +1423,35 @@ def _run_video_pipeline(
         active_persons = 0
         if res.boxes is not None and res.boxes.id is not None and res.keypoints is not None:
             ids_np = res.boxes.id.int().cpu().numpy()
+            bconf_np = res.boxes.conf.cpu().numpy()
             active_persons = len(ids_np)
-            for tid, box, xy, cf in zip(
+            for tid, bcf, box, xy, cf in zip(
                 ids_np,
+                bconf_np,
                 res.boxes.xyxy.cpu().numpy(),
                 res.keypoints.xy.cpu().numpy(),
                 res.keypoints.conf.cpu().numpy(),
             ):
                 tid = int(tid)
                 uids.add(tid)
+                total_dets += 1
+                if float(bcf) >= 0.60:
+                    hc_dets += 1
+                    hc_uids.add(tid)
                 track_frames[tid] += 1
                 buf_xy.setdefault(tid, deque(maxlen=WIN_SIZE)).append(xy)
                 buf_sc.setdefault(tid, deque(maxlen=WIN_SIZE)).append(cf)
                 if len(buf_xy[tid]) == WIN_SIZE:
                     if tid not in last_lbl or (n % stride == 0):
                         ten = preprocess_window(np.stack(buf_xy[tid]), np.stack(buf_sc[tid]))
+                        if len(sample_windows) < 30:
+                            sample_windows.append(ten)
                         lg = sess.run(None, {in_name: ten})[0][0]
-                        pr = np.exp(lg - lg.max())
-                        pr /= pr.sum()
-                        c = int(pr.argmax())
+                        c, conf_val = _softmax_pred(lg)
                         cname = CLASS_NAMES[c]
                         last_cls[tid] = cname
-                        last_conf[tid] = float(pr[c])
-                        last_lbl[tid] = f"{cname} ({pr[c]*100:.0f}%)"
+                        last_conf[tid] = conf_val
+                        last_lbl[tid] = f"{cname} ({conf_val*100:.0f}%)"
                     counts[last_cls[tid]] += 1
                     track_actions.setdefault(tid, Counter())[last_cls[tid]] += 1
                     track_confs.setdefault(tid, []).append(last_conf[tid])
@@ -1228,6 +1480,9 @@ def _run_video_pipeline(
             raw_mp4.unlink()
         except OSError:
             pass
+    runtime_compare, occlusion_compare, tracking_compare = run_live_comparisons(
+        sample_windows, n, det_conf, hc_dets, total_dets, len(hc_uids), len(uids),
+    )
     avg_s1 = float(np.mean(s1_ms)) if s1_ms else 0.0
     avg_all = float(np.mean(all_ms)) if all_ms else 0.0
     total_preds = sum(counts.values())
@@ -1258,6 +1513,9 @@ def _run_video_pipeline(
         "actions": actions,
         "per_track": per_track,
         "timeline": timeline,
+        "runtime_compare": runtime_compare,
+        "occlusion_compare": occlusion_compare,
+        "tracking_compare": tracking_compare,
     }, 200
 
 
