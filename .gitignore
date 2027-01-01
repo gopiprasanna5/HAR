@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Runtime / temporary web app outputs
+web_app/outputs/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

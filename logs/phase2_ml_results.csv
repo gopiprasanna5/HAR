@@ -1,0 +1,4 @@
+Model,Top-1 Acc (%),Macro F1,Train Time (s),Latency (ms/win),Size (MB)
+XGBoost,82.91,0.8248,5.1,0.0139,5.37
+Random Forest,82.16,0.8173,24.34,0.031,51.84
+SVM (RBF),81.62,0.8115,4.4,0.62,4.08

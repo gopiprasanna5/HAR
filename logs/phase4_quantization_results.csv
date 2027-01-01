@@ -1,0 +1,5 @@
+Runtime,Size (MB),Top-1 Acc (%),Latency (ms),FPS (Stage 2)
+PyTorch FP32 (Tesla T4),5.39,91.57,6.698,149.3
+ONNX Runtime FP32 (T4 CUDA),5.35,91.57,2.445,408.9
+ONNX Runtime INT8 (CPU),1.43,89.13,48.883,20.5
+TensorRT FP16 (Tesla T4),6.64,91.57,0.996,1003.9

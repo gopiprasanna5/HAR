@@ -1,0 +1,992 @@
+"""FastAPI + HTML/CSS/JS/Bootstrap 5 Web App for Multi-Person Action Recognition.
+
+Runs on Google Colab (Tesla T4 GPU), auto-restores trained models & plots from
+Google Drive, and serves a polished Bootstrap 5 frontend with zero Gradio bloat.
+"""
+
+from __future__ import annotations
+
+import base64
+import subprocess
+import time
+import urllib.request
+import zipfile
+from collections import Counter, deque
+from pathlib import Path
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+import pandas as pd
+import uvicorn
+from fastapi import FastAPI, File, Form, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from ultralytics import YOLO
+
+# ---------------------------------------------------------------------------
+# Paths & Auto-Restore from Google Drive
+# ---------------------------------------------------------------------------
+SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT = SCRIPT_DIR if (SCRIPT_DIR / "models").exists() else Path("/content/HAR_STGCN_Project")
+DRIVE_ZIP = Path("/content/drive/MyDrive/HAR_STGCN_Project_Results/HAR_STGCN_Light_Results.zip")
+APP_DIR = ROOT / "web_app"
+PLOTS_DIR = ROOT / "outputs" / "plots"
+OUT_VID_DIR = APP_DIR / "outputs"
+OUT_VID_DIR.mkdir(parents=True, exist_ok=True)
+
+SAMPLE_VIDEO_URL = (
+    "https://github.com/intel-iot-devkit/sample-videos/raw/master/people-detection.mp4"
+)
+SAMPLE_VIDEO_PATH = ROOT / "data" / "raw_videos" / "people-detection.mp4"
+
+CLASS_NAMES = [
+    "Sit down",
+    "Stand up",
+    "Falling down",
+    "Punching/slapping",
+    "Kicking",
+    "Walking towards",
+]
+COCO_EDGES = [
+    (0, 1), (0, 2), (1, 3), (2, 4),
+    (5, 6), (5, 7), (7, 9), (6, 8), (8, 10),
+    (5, 11), (6, 12), (11, 12),
+    (11, 13), (13, 15), (12, 14), (14, 16),
+]
+COCO_L_SHOULDER, COCO_R_SHOULDER = 5, 6
+COCO_L_HIP, COCO_R_HIP = 11, 12
+CONF_KP_THR = 0.25
+WIN_SIZE = 30
+EPS = 1e-5
+
+
+def ensure_artifacts() -> bool:
+    ROOT.mkdir(parents=True, exist_ok=True)
+    SAMPLE_VIDEO_PATH.parent.mkdir(parents=True, exist_ok=True)
+    onnx_fp32 = ROOT / "models" / "export" / "stgcn_attn_fp32.onnx"
+    if not onnx_fp32.exists() and DRIVE_ZIP.exists():
+        print(f"[RESTORE] Extracting {DRIVE_ZIP} ...", flush=True)
+        with zipfile.ZipFile(DRIVE_ZIP, "r") as zf:
+            zf.extractall(ROOT)
+    if not SAMPLE_VIDEO_PATH.exists():
+        try:
+            req = urllib.request.Request(SAMPLE_VIDEO_URL, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as r, open(SAMPLE_VIDEO_PATH, "wb") as f:
+                f.write(r.read())
+        except Exception as exc:
+            print(f"[WARN] Sample video fetch failed: {exc}", flush=True)
+    return onnx_fp32.exists()
+
+
+MODELS_READY = ensure_artifacts()
+
+_POSE_MODEL: YOLO | None = None
+_ORT_SESSIONS: dict[str, ort.InferenceSession] = {}
+
+
+def get_pose_model() -> YOLO:
+    global _POSE_MODEL
+    if _POSE_MODEL is None:
+        pose_model = ROOT / "yolo11n-pose.pt"
+        _POSE_MODEL = YOLO(str(pose_model if pose_model.exists() else "yolo11n-pose.pt"))
+    return _POSE_MODEL
+
+
+def get_action_session(precision: str) -> ort.InferenceSession | None:
+    key = "int8" if precision.lower() == "int8" else "fp32"
+    if key in _ORT_SESSIONS:
+        return _ORT_SESSIONS[key]
+    if key == "int8":
+        path = ROOT / "models" / "export" / "stgcn_attn_int8.onnx"
+        providers = ["CPUExecutionProvider"]
+    else:
+        path = ROOT / "models" / "export" / "stgcn_attn_fp32.onnx"
+        providers = (
+            ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            if "CUDAExecutionProvider" in ort.get_available_providers()
+            else ["CPUExecutionProvider"]
+        )
+    if not path.exists():
+        return None
+    sess = ort.InferenceSession(str(path), providers=providers)
+    _ORT_SESSIONS[key] = sess
+    return sess
+
+
+def preprocess_window(xy_seq: np.ndarray, sc_seq: np.ndarray) -> np.ndarray:
+    valid = sc_seq >= CONF_KP_THR
+    out = xy_seq.astype(np.float32).copy()
+    out[~valid] = 0.0
+    out_v = valid.copy()
+    for j in range(17):
+        idx = np.where(valid[:, j])[0]
+        if len(idx) < 2:
+            continue
+        for a, b in zip(idx[:-1], idx[1:]):
+            gap = b - a - 1
+            if 1 <= gap <= 5:
+                for c in range(2):
+                    out[a + 1 : b, j, c] = np.linspace(out[a, j, c], out[b, j, c], gap + 2)[1:-1]
+                out_v[a + 1 : b, j] = True
+
+    norm = np.zeros_like(out, dtype=np.float32)
+    for t in range(out.shape[0]):
+        fv = out_v[t]
+        if fv.sum() < 2:
+            continue
+        root = (
+            0.5 * (out[t, COCO_L_HIP] + out[t, COCO_R_HIP])
+            if (fv[COCO_L_HIP] and fv[COCO_R_HIP])
+            else out[t, fv].mean(axis=0)
+        )
+        if fv[COCO_L_SHOULDER] and fv[COCO_R_SHOULDER]:
+            neck = 0.5 * (out[t, COCO_L_SHOULDER] + out[t, COCO_R_SHOULDER])
+            scale = float(np.linalg.norm(neck - root))
+        else:
+            scale = 0.0
+        if scale < 1e-2:
+            ys = out[t, fv, 1]
+            scale = float(ys.max() - ys.min())
+        if scale < 1e-2:
+            scale = 1.0
+        norm[t, fv] = (out[t, fv] - root) / (scale + EPS)
+    return np.clip(norm, -10.0, 10.0).transpose(2, 0, 1)[None, ...].astype(np.float32)
+
+
+def draw_person(frame, box, xy, cf, tid, label, color=(37, 99, 235)):
+    x1, y1, x2, y2 = [int(v) for v in box]
+    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+    for a, b in COCO_EDGES:
+        if cf[a] >= CONF_KP_THR and cf[b] >= CONF_KP_THR:
+            cv2.line(frame, (int(xy[a, 0]), int(xy[a, 1])), (int(xy[b, 0]), int(xy[b, 1])), (16, 185, 129), 2)
+    for j in range(17):
+        if cf[j] >= CONF_KP_THR:
+            cv2.circle(frame, (int(xy[j, 0]), int(xy[j, 1])), 3, (239, 68, 68), -1)
+    text = f"ID {tid} | {label}"
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 2)
+    ty = max(th + 8, y1 - 6)
+    cv2.rectangle(frame, (x1, ty - th - 6), (x1 + tw + 8, ty + 4), color, -1)
+    cv2.putText(frame, text, (x1 + 4, ty - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2, cv2.LINE_AA)
+
+
+def reencode_h264(src: Path, dst: Path) -> Path:
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(src), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dst)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+        )
+        return dst
+    except Exception:
+        return src
+
+
+def load_table(filename: str, fallback: list[dict]) -> list[dict]:
+    p = ROOT / "logs" / filename
+    if p.exists():
+        try:
+            return pd.read_csv(p).to_dict(orient="records")
+        except Exception:
+            pass
+    return fallback
+
+
+# ---------------------------------------------------------------------------
+# Bootstrap 5 + Custom CSS + Vanilla JS Frontend
+# ---------------------------------------------------------------------------
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HAR ST-GCN | Multi-Person Action Recognition</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet" />
+  <style>
+    :root {
+      --navy: #142847;
+      --teal: #0f766e;
+      --teal-soft: #e6f5f3;
+      --bg: #f4f7fb;
+      --border: #dde4ee;
+      --text: #1e293b;
+      --muted: #64748b;
+    }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    .topbar {
+      background: linear-gradient(120deg, var(--navy) 0%, #1d4ed8 55%, var(--teal) 100%);
+      color: #fff;
+      padding: 1.5rem 0;
+      box-shadow: 0 4px 18px rgba(20, 40, 71, 0.16);
+    }
+    .brand-badge {
+      background: rgba(255,255,255,0.16);
+      border: 1px solid rgba(255,255,255,0.28);
+      border-radius: 999px;
+      font-size: 0.78rem;
+      padding: 0.25rem 0.75rem;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .status-dot {
+      width: 8px; height: 8px; border-radius: 50%; background: #34d399;
+      display: inline-block;
+    }
+    .mode-switcher .btn-check:checked + .btn {
+      background: var(--navy);
+      border-color: var(--navy);
+      color: #fff;
+      box-shadow: 0 4px 12px rgba(20,40,71,0.22);
+    }
+    .mode-switcher .btn {
+      border: 1.5px solid #cbd5e1;
+      background: #fff;
+      color: var(--navy);
+      font-weight: 600;
+      padding: 0.65rem 1.6rem;
+      border-radius: 10px !important;
+      transition: all 0.18s ease;
+    }
+    .card-modern {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 0 3px 14px rgba(15, 23, 42, 0.04);
+    }
+    .section-title {
+      font-weight: 700;
+      color: var(--navy);
+      border-left: 4px solid var(--teal);
+      padding-left: 12px;
+      margin-bottom: 1rem;
+    }
+    .dropzone {
+      border: 2px dashed #b9c7da;
+      background: #f8fafc;
+      border-radius: 12px;
+      padding: 1.5rem 1rem;
+      text-align: center;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+    .dropzone:hover, .dropzone.drag {
+      border-color: var(--teal);
+      background: var(--teal-soft);
+    }
+    .btn-run {
+      background: linear-gradient(120deg, var(--navy), var(--teal));
+      border: none;
+      color: #fff;
+      font-weight: 600;
+      padding: 0.72rem 1.2rem;
+      border-radius: 10px;
+      transition: transform 0.12s ease, opacity 0.12s ease;
+    }
+    .btn-run:hover { opacity: 0.94; color: #fff; transform: translateY(-1px); }
+    .btn-run:disabled { opacity: 0.65; }
+    .media-frame {
+      background: #0f172a;
+      border-radius: 12px;
+      overflow: hidden;
+      min-height: 290px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .media-frame video, .media-frame img {
+      width: 100%;
+      max-height: 460px;
+      object-fit: contain;
+      display: block;
+    }
+    .placeholder-txt { color: #94a3b8; text-align: center; padding: 2rem; }
+    .stat-pill {
+      background: #f1f5f9;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.65rem 0.9rem;
+    }
+    .stat-pill .val { font-weight: 700; font-size: 1.08rem; color: var(--navy); }
+    .stat-pill .lbl { font-size: 0.76rem; color: var(--muted); }
+    .table-clean thead th {
+      background: var(--navy);
+      color: #fff;
+      font-size: 0.82rem;
+      font-weight: 600;
+      border: none;
+      white-space: nowrap;
+    }
+    .table-clean tbody td { font-size: 0.86rem; vertical-align: middle; }
+    .plot-card img {
+      width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 0 0 12px 12px;
+      cursor: zoom-in;
+    }
+    .plot-card .card-header {
+      background: #f8fafc;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+      color: var(--navy);
+      border-radius: 12px 12px 0 0 !important;
+    }
+    footer { color: var(--muted); font-size: 0.82rem; }
+  </style>
+</head>
+<body>
+
+  <!-- Top Header -->
+  <header class="topbar mb-4">
+    <div class="container">
+      <div class="d-flex flex-wrap justify-content-between align-items-center gap-3">
+        <div>
+          <h1 class="h3 fw-bold mb-1">Lightweight Spatio-Temporal Multi-Person Action Recognition</h1>
+          <div class="small opacity-75">YOLO11n-Pose &bull; ByteTrack &bull; Attention ST-GCN (TAM + GAT) &bull; ONNX &amp; TensorRT 11.5 FP16</div>
+        </div>
+        <div class="brand-badge">
+          <span class="status-dot" id="statusDot"></span>
+          <span id="statusText">Checking models...</span>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container pb-5">
+
+    <!-- Mode Toggle Radio Buttons -->
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-3 mb-4">
+      <div class="mode-switcher d-flex align-items-center gap-2" role="group" aria-label="Select Input Mode">
+        <span class="text-muted fw-semibold small me-2">INPUT MODE:</span>
+        <input type="radio" class="btn-check" name="inputMode" id="modeVideo" value="video" checked />
+        <label class="btn" for="modeVideo"><i class="bi bi-camera-video me-1"></i> Video</label>
+
+        <input type="radio" class="btn-check" name="inputMode" id="modeImage" value="image" />
+        <label class="btn" for="modeImage"><i class="bi bi-image me-1"></i> Image</label>
+      </div>
+      <div class="small text-muted">
+        <i class="bi bi-cpu me-1"></i> 6 Classes: Sit down, Stand up, Falling down, Punching/slapping, Kicking, Walking towards
+      </div>
+    </div>
+
+    <!-- VIDEO SECTION -->
+    <section id="videoSection" class="mb-5">
+      <div class="card-modern p-4">
+        <h4 class="section-title"><i class="bi bi-film me-2 text-teal"></i>Multi-Person Video Action Recognition</h4>
+        <div class="row g-4">
+          <div class="col-lg-5">
+            <!-- Data Source Dropdown: 1. Built-in / 2. Own Case -->
+            <div class="mb-3">
+              <label for="videoSourceMode" class="form-label small fw-semibold text-muted mb-1">Video Source</label>
+              <select class="form-select fw-medium" id="videoSourceMode">
+                <option value="builtin" selected>1. Built-in (Sample Video)</option>
+                <option value="own">2. Own Case (Upload Video)</option>
+              </select>
+            </div>
+
+            <!-- Built-in sample video selector -->
+            <div class="mb-3" id="builtinVideoWrap">
+              <label for="sampleVideoSelect" class="form-label small fw-semibold text-muted mb-1">Select Sample Video</label>
+              <select class="form-select" id="sampleVideoSelect">
+                <option value="people-detection.mp4" selected>people-detection.mp4 (Corridor multi-person clip)</option>
+              </select>
+            </div>
+
+            <!-- Own case drag & drop uploader -->
+            <div class="dropzone mb-3 d-none" id="videoDropzone" onclick="document.getElementById('videoFile').click()">
+              <i class="bi bi-cloud-arrow-up fs-2 text-primary"></i>
+              <div class="fw-semibold mt-1" id="videoFileName">Click or drag &amp; drop your video (.mp4, .avi)</div>
+              <div class="small text-muted">Supports multi-person indoor/outdoor footage</div>
+              <input type="file" id="videoFile" accept="video/*" class="d-none" />
+            </div>
+
+            <div class="mb-3">
+              <label class="form-label small fw-semibold text-muted mb-1">Stage 2 Action Model Precision</label>
+              <div class="d-flex gap-3">
+                <div class="form-check">
+                  <input class="form-check-input" type="radio" name="precision" id="precFp32" value="fp32" checked />
+                  <label class="form-check-label small" for="precFp32">ONNX FP32 (High Accuracy)</label>
+                </div>
+                <div class="form-check">
+                  <input class="form-check-input" type="radio" name="precision" id="precInt8" value="int8" />
+                  <label class="form-check-label small" for="precInt8">ONNX INT8 (Compact, 1.43 MB)</label>
+                </div>
+              </div>
+            </div>
+
+            <div class="mb-3">
+              <div class="d-flex justify-content-between small fw-semibold text-muted">
+                <span>Detection Confidence</span><span id="vidConfVal">0.10</span>
+              </div>
+              <input type="range" class="form-range" id="vidConf" min="0.05" max="0.80" step="0.05" value="0.10" />
+            </div>
+
+            <div class="mb-4">
+              <div class="d-flex justify-content-between small fw-semibold text-muted">
+                <span>Max Frames to Process</span><span id="maxFramesVal">180</span>
+              </div>
+              <input type="range" class="form-range" id="maxFrames" min="30" max="450" step="30" value="180" />
+            </div>
+
+            <button class="btn btn-run w-100" id="runVideoBtn" onclick="runVideoInference()">
+              <i class="bi bi-play-fill me-1"></i> Run Detection, Tracking &amp; Action Recognition
+            </button>
+            <div id="videoAlert" class="mt-3"></div>
+          </div>
+
+          <div class="col-lg-7">
+            <div class="media-frame mb-3" id="videoOutputBox">
+              <div class="placeholder-txt">
+                <i class="bi bi-play-circle fs-1 d-block mb-2 opacity-50"></i>
+                Annotated video output will appear here
+              </div>
+            </div>
+
+            <div class="row g-2 mb-3 d-none" id="videoStatsRow">
+              <div class="col-6 col-md-3"><div class="stat-pill"><div class="lbl">Frames</div><div class="val" id="vsFrames">-</div></div></div>
+              <div class="col-6 col-md-3"><div class="stat-pill"><div class="lbl">Track IDs</div><div class="val" id="vsIds">-</div></div></div>
+              <div class="col-6 col-md-3"><div class="stat-pill"><div class="lbl">Stage 1</div><div class="val" id="vsS1">-</div></div></div>
+              <div class="col-6 col-md-3"><div class="stat-pill"><div class="lbl">E2E Speed</div><div class="val" id="vsFps">-</div></div></div>
+            </div>
+
+            <div id="videoDownloadWrap" class="mb-3 d-none">
+              <a id="videoDownloadBtn" class="btn btn-sm btn-outline-primary" download>
+                <i class="bi bi-download me-1"></i> Download Annotated MP4
+              </a>
+            </div>
+
+            <div class="table-responsive" id="videoTableWrap"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- IMAGE SECTION -->
+    <section id="imageSection" class="mb-5 d-none">
+      <div class="card-modern p-4">
+        <h4 class="section-title"><i class="bi bi-person-bounding-box me-2"></i>Single-Image Pose Estimation</h4>
+        <div class="row g-4">
+          <div class="col-lg-5">
+            <div class="dropzone mb-3" id="imageDropzone" onclick="document.getElementById('imageFile').click()">
+              <i class="bi bi-image fs-2 text-success"></i>
+              <div class="fw-semibold mt-1" id="imageFileName">Click or drag &amp; drop an image (.jpg, .png)</div>
+              <div class="small text-muted">Detects all people &amp; 17 COCO anatomical keypoints</div>
+              <input type="file" id="imageFile" accept="image/*" class="d-none" />
+            </div>
+
+            <div class="mb-4">
+              <div class="d-flex justify-content-between small fw-semibold text-muted">
+                <span>Person Confidence Threshold</span><span id="imgConfVal">0.25</span>
+              </div>
+              <input type="range" class="form-range" id="imgConf" min="0.10" max="0.90" step="0.05" value="0.25" />
+            </div>
+
+            <button class="btn btn-run w-100" id="runImageBtn" onclick="runImageInference()">
+              <i class="bi bi-search me-1"></i> Detect People &amp; 17 Keypoints
+            </button>
+            <div id="imageAlert" class="mt-3"></div>
+          </div>
+
+          <div class="col-lg-7">
+            <div class="media-frame mb-3" id="imageOutputBox">
+              <div class="placeholder-txt">
+                <i class="bi bi-person-arms-up fs-1 d-block mb-2 opacity-50"></i>
+                Annotated skeleton image will appear here
+              </div>
+            </div>
+            <div id="imageStatsText" class="small fw-semibold text-muted mb-2"></div>
+            <div class="table-responsive" id="imageTableWrap"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RESULTS & PLOTS SECTION (hidden until a test case runs) -->
+    <section id="resultsSection" class="d-none">
+      <div class="card-modern p-4 mb-4">
+        <h4 class="section-title"><i class="bi bi-bar-chart-line me-2"></i>Experimental Results</h4>
+        <div class="row g-4">
+          <div class="col-lg-6">
+            <h6 class="fw-bold text-secondary mb-2">Phase 2 &mdash; Kinematic ML Baselines (104 Features)</h6>
+            <div class="table-responsive" id="tblML"></div>
+          </div>
+          <div class="col-lg-6">
+            <h6 class="fw-bold text-secondary mb-2">Phase 3 &mdash; Deep Spatio-Temporal Models (25 Epochs)</h6>
+            <div class="table-responsive" id="tblDL"></div>
+          </div>
+          <div class="col-lg-6">
+            <h6 class="fw-bold text-secondary mb-2">Ablation Study 3 &mdash; Keypoint Dropout Robustness (%)</h6>
+            <div class="table-responsive" id="tblOCC"></div>
+          </div>
+          <div class="col-lg-6">
+            <h6 class="fw-bold text-secondary mb-2">Phase 4 &mdash; Edge Export &amp; Quantization (ONNX &amp; TensorRT FP16)</h6>
+            <div class="table-responsive" id="tblQ"></div>
+          </div>
+          <div class="col-12">
+            <h6 class="fw-bold text-secondary mb-2">Ablation Study 2 &mdash; Tracking Comparison (people-detection.mp4, 300 frames)</h6>
+            <div class="table-responsive" id="tblTR"></div>
+          </div>
+        </div>
+      </div>
+
+      <h4 class="section-title mb-3"><i class="bi bi-graph-up me-2"></i>Training &amp; Evaluation Plots (100% Full Width)</h4>
+      <div id="plotsContainer" class="d-flex flex-column gap-4"></div>
+    </section>
+
+  </main>
+
+  <!-- Image Lightbox Modal -->
+  <div class="modal fade" id="plotModal" tabindex="-1">
+    <div class="modal-dialog modal-xl modal-dialog-centered">
+      <div class="modal-content">
+        <div class="modal-header py-2">
+          <h6 class="modal-title fw-bold" id="plotModalTitle">Plot</h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+        </div>
+        <div class="modal-body p-2 text-center bg-white">
+          <img id="plotModalImg" src="" class="img-fluid" alt="Full plot" />
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <footer class="text-center pb-4">
+    <div class="container">Lightweight Spatio-Temporal Framework for Multi-Person Detection &amp; Action Recognition</div>
+  </footer>
+
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+  <script>
+    // Radio mode toggle
+    document.querySelectorAll('input[name="inputMode"]').forEach(el => {
+      el.addEventListener("change", () => {
+        const isVideo = el.value === "video";
+        document.getElementById("videoSection").classList.toggle("d-none", !isVideo);
+        document.getElementById("imageSection").classList.toggle("d-none", isVideo);
+      });
+    });
+
+    // Video Source Dropdown (1. Built-in / 2. Own Case)
+    document.getElementById("videoSourceMode").addEventListener("change", e => {
+      const isBuiltin = e.target.value === "builtin";
+      document.getElementById("builtinVideoWrap").classList.toggle("d-none", !isBuiltin);
+      document.getElementById("videoDropzone").classList.toggle("d-none", isBuiltin);
+      document.getElementById("videoAlert").innerHTML = "";
+    });
+
+    // Range sliders live labels
+    document.getElementById("vidConf").addEventListener("input", e => {
+      document.getElementById("vidConfVal").textContent = parseFloat(e.target.value).toFixed(2);
+    });
+    document.getElementById("maxFrames").addEventListener("input", e => {
+      document.getElementById("maxFramesVal").textContent = e.target.value;
+    });
+    document.getElementById("imgConf").addEventListener("input", e => {
+      document.getElementById("imgConfVal").textContent = parseFloat(e.target.value).toFixed(2);
+    });
+
+    // File pickers & drag/drop
+    function wireDropzone(dzId, inputId, labelId) {
+      const dz = document.getElementById(dzId);
+      const inp = document.getElementById(inputId);
+      const lbl = document.getElementById(labelId);
+      inp.addEventListener("change", () => {
+        if (inp.files.length) lbl.textContent = inp.files[0].name;
+      });
+      dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("drag"); });
+      dz.addEventListener("dragleave", () => dz.classList.remove("drag"));
+      dz.addEventListener("drop", e => {
+        e.preventDefault(); dz.classList.remove("drag");
+        if (e.dataTransfer.files.length) {
+          inp.files = e.dataTransfer.files;
+          lbl.textContent = e.dataTransfer.files[0].name;
+        }
+      });
+    }
+    wireDropzone("videoDropzone", "videoFile", "videoFileName");
+    wireDropzone("imageDropzone", "imageFile", "imageFileName");
+
+    function renderTable(targetId, rows) {
+      const el = document.getElementById(targetId);
+      if (!rows || !rows.length) {
+        el.innerHTML = '<div class="text-muted small">No records available.</div>';
+        return;
+      }
+      const cols = Object.keys(rows[0]);
+      let html = '<table class="table table-sm table-striped table-hover table-clean border mb-0"><thead><tr>';
+      cols.forEach(c => { html += `<th>${c}</th>`; });
+      html += '</tr></thead><tbody>';
+      rows.forEach(r => {
+        html += '<tr>';
+        cols.forEach((c, i) => {
+          const cls = i === 0 ? ' class="fw-semibold"' : '';
+          html += `<td${cls}>${r[c]}</td>`;
+        });
+        html += '</tr>';
+      });
+      html += '</tbody></table>';
+      el.innerHTML = html;
+    }
+
+    async function loadDashboard() {
+      try {
+        const res = await fetch("/api/metrics");
+        const data = await res.json();
+        document.getElementById("statusText").textContent = data.models_ready
+          ? "Models Ready"
+          : "Models Missing";
+        document.getElementById("statusDot").style.background = data.models_ready ? "#34d399" : "#f87171";
+        if (data.sample_videos && data.sample_videos.length) {
+          const sel = document.getElementById("sampleVideoSelect");
+          sel.innerHTML = data.sample_videos.map(v => `<option value="${v.id}">${v.label}</option>`).join("");
+        }
+        renderTable("tblML", data.ml);
+        renderTable("tblDL", data.dl);
+        renderTable("tblOCC", data.occ);
+        renderTable("tblQ", data.quant);
+        renderTable("tblTR", data.track);
+
+        const pc = document.getElementById("plotsContainer");
+        pc.innerHTML = "";
+        data.plots.forEach(p => {
+          const card = document.createElement("div");
+          card.className = "card card-modern plot-card border";
+          card.innerHTML = `
+            <div class="card-header d-flex justify-content-between align-items-center py-2 px-3">
+              <span>${p.title}</span>
+              <span class="badge bg-light text-secondary border">Click to zoom</span>
+            </div>
+            <img src="${p.url}" alt="${p.title}" loading="lazy" />
+          `;
+          card.querySelector("img").addEventListener("click", () => {
+            document.getElementById("plotModalTitle").textContent = p.title;
+            document.getElementById("plotModalImg").src = p.url;
+            new bootstrap.Modal(document.getElementById("plotModal")).show();
+          });
+          pc.appendChild(card);
+        });
+      } catch (err) {
+        document.getElementById("statusText").textContent = "API Error";
+      }
+    }
+
+    async function runVideoInference() {
+      const btn = document.getElementById("runVideoBtn");
+      const alertBox = document.getElementById("videoAlert");
+      alertBox.innerHTML = "";
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Processing video...';
+
+      try {
+        const fd = new FormData();
+        const sourceMode = document.getElementById("videoSourceMode").value;
+        const fileInput = document.getElementById("videoFile");
+        if (sourceMode === "own") {
+          if (!fileInput.files.length) {
+            throw new Error("Please drag & drop or select your own video file.");
+          }
+          fd.append("file", fileInput.files[0]);
+          fd.append("use_sample", "false");
+        } else {
+          fd.append("use_sample", "true");
+          fd.append("sample_name", document.getElementById("sampleVideoSelect").value);
+        }
+        fd.append("precision", document.querySelector('input[name="precision"]:checked').value);
+        fd.append("det_conf", document.getElementById("vidConf").value);
+        fd.append("max_frames", document.getElementById("maxFrames").value);
+
+        const res = await fetch("/api/predict-video", { method: "POST", body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Video inference failed");
+
+        document.getElementById("videoOutputBox").innerHTML =
+          `<video controls autoplay muted playsinline src="${data.video_url}"></video>`;
+        document.getElementById("videoStatsRow").classList.remove("d-none");
+        document.getElementById("vsFrames").textContent = data.frames;
+        document.getElementById("vsIds").textContent = data.unique_ids;
+        document.getElementById("vsS1").textContent = `${data.stage1_ms} ms`;
+        document.getElementById("vsFps").textContent = `${data.fps} FPS`;
+        document.getElementById("videoDownloadWrap").classList.remove("d-none");
+        document.getElementById("videoDownloadBtn").href = data.video_url;
+        renderTable("videoTableWrap", data.actions);
+        document.getElementById("resultsSection").classList.remove("d-none");
+      } catch (err) {
+        alertBox.innerHTML = `<div class="alert alert-danger py-2 small mb-0">${err.message}</div>`;
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = '<i class="bi bi-play-fill me-1"></i> Run Detection, Tracking &amp; Action Recognition';
+      }
+    }
+
+    async function runImageInference() {
+      const btn = document.getElementById("runImageBtn");
+      const alertBox = document.getElementById("imageAlert");
+      const fileInput = document.getElementById("imageFile");
+      alertBox.innerHTML = "";
+      if (!fileInput.files.length) {
+        alertBox.innerHTML = '<div class="alert alert-warning py-2 small mb-0">Please choose an image file first.</div>';
+        return;
+      }
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Detecting pose...';
+
+      try {
+        const fd = new FormData();
+        fd.append("file", fileInput.files[0]);
+        fd.append("det_conf", document.getElementById("imgConf").value);
+        const res = await fetch("/api/predict-image", { method: "POST", body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Image inference failed");
+
+        document.getElementById("imageOutputBox").innerHTML = `<img src="${data.image_data}" alt="Pose output" />`;
+        document.getElementById("imageStatsText").textContent =
+          `Detected ${data.count} person(s) in ${data.latency_ms} ms (${data.fps} FPS) using YOLO11n-Pose.`;
+        renderTable("imageTableWrap", data.persons);
+        document.getElementById("resultsSection").classList.remove("d-none");
+      } catch (err) {
+        alertBox.innerHTML = `<div class="alert alert-danger py-2 small mb-0">${err.message}</div>`;
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = '<i class="bi bi-search me-1"></i> Detect People &amp; 17 Keypoints';
+      }
+    }
+
+    loadDashboard();
+  </script>
+</body>
+</html>
+"""
+
+# ---------------------------------------------------------------------------
+# FastAPI App
+# ---------------------------------------------------------------------------
+app = FastAPI(title="HAR ST-GCN Action Recognition API")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+if PLOTS_DIR.exists():
+    app.mount("/plots", StaticFiles(directory=str(PLOTS_DIR)), name="plots")
+app.mount("/videos", StaticFiles(directory=str(OUT_VID_DIR)), name="videos")
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return HTML_PAGE
+
+
+@app.get("/api/metrics")
+def api_metrics():
+    plots = []
+    for fname, title in [
+        ("phase1_dataset_summary.png", "Phase 1 — NTU-60 2D Distribution & Normalized Skeleton"),
+        ("phase2_best_ml_confusion.png", "Phase 2 — XGBoost Confusion Matrix (Best ML Baseline)"),
+        ("phase3_training_and_occlusion.png", "Phase 3 — Training Curves & Occlusion Ablation (Study 3)"),
+        ("phase3_best_dl_confusion.png", "Phase 3 — Best Deep Model Confusion Matrix"),
+        ("phase4_quantization_summary.png", "Phase 4 — Quantization & Edge Benchmarks (Study 4)"),
+    ]:
+        if (PLOTS_DIR / fname).exists():
+            plots.append({"title": title, "url": f"/plots/{fname}"})
+
+    sample_videos = []
+    if SAMPLE_VIDEO_PATH.exists():
+        sample_videos.append({"id": "people-detection.mp4", "label": "people-detection.mp4 (Corridor multi-person clip)"})
+    demo_out = ROOT / "outputs" / "videos" / "end_to_end_demo.mp4"
+    if demo_out.exists():
+        sample_videos.append({"id": "end_to_end_demo.mp4", "label": "end_to_end_demo.mp4 (Saved annotated demo clip)"})
+
+    quant_rows = load_table("phase4_quantization_results.csv", [
+        {"Runtime": "PyTorch FP32", "Size (MB)": 5.39, "Top-1 Acc (%)": 91.57, "Latency (ms)": 6.698, "FPS (Stage 2)": 149.3},
+        {"Runtime": "ONNX Runtime FP32", "Size (MB)": 5.35, "Top-1 Acc (%)": 91.57, "Latency (ms)": 2.445, "FPS (Stage 2)": 408.9},
+        {"Runtime": "ONNX Runtime INT8", "Size (MB)": 1.43, "Top-1 Acc (%)": 89.13, "Latency (ms)": 48.883, "FPS (Stage 2)": 20.5},
+        {"Runtime": "TensorRT FP16", "Size (MB)": 6.64, "Top-1 Acc (%)": 91.57, "Latency (ms)": 0.996, "FPS (Stage 2)": 1003.9},
+    ])
+    for row in quant_rows:
+        rt = str(row.get("Runtime", ""))
+        for tag in (" (Tesla T4)", " (T4 CUDA)", " (CPU)", " (GPU)"):
+            rt = rt.replace(tag, "")
+        row["Runtime"] = rt.strip()
+
+    return {
+        "models_ready": MODELS_READY,
+        "sample_videos": sample_videos,
+        "ml": load_table("phase2_ml_results.csv", [
+            {"Model": "XGBoost", "Top-1 Acc (%)": 82.91, "Macro F1": 0.8248, "Train Time (s)": 5.10, "Latency (ms/win)": 0.0139, "Size (MB)": 5.37},
+            {"Model": "Random Forest", "Top-1 Acc (%)": 82.16, "Macro F1": 0.8173, "Train Time (s)": 24.34, "Latency (ms/win)": 0.0310, "Size (MB)": 51.84},
+            {"Model": "SVM (RBF)", "Top-1 Acc (%)": 81.62, "Macro F1": 0.8115, "Train Time (s)": 4.40, "Latency (ms/win)": 0.6200, "Size (MB)": 4.08},
+        ]),
+        "dl": load_table("phase3_dl_results.csv", [
+            {"Model": "stgcn_attn", "Params (K)": 1327.1, "Top-1 Acc (%)": 91.57, "Macro F1": 0.9142, "Train Time (s)": 275.9, "Checkpoint (MB)": 5.39},
+            {"Model": "stgcn_tam", "Params (K)": 1219.3, "Top-1 Acc (%)": 91.57, "Macro F1": 0.9141, "Train Time (s)": 202.0, "Checkpoint (MB)": 4.95},
+            {"Model": "stgcn_base", "Params (K)": 1192.3, "Top-1 Acc (%)": 91.29, "Macro F1": 0.9115, "Train Time (s)": 180.7, "Checkpoint (MB)": 4.84},
+            {"Model": "stgcn_gat", "Params (K)": 1300.1, "Top-1 Acc (%)": 90.73, "Macro F1": 0.9051, "Train Time (s)": 264.3, "Checkpoint (MB)": 5.27},
+            {"Model": "cnn_bilstm_tam", "Params (K)": 728.1, "Top-1 Acc (%)": 90.07, "Macro F1": 0.8983, "Train Time (s)": 45.9, "Checkpoint (MB)": 2.93},
+        ]),
+        "occ": [
+            {"Model": "cnn_bilstm_tam", "0% drop": 90.07, "10% drop": 70.48, "20% drop": 52.08, "35% drop": 25.96, "50% drop": 18.14},
+            {"Model": "stgcn_attn", "0% drop": 91.57, "10% drop": 57.08, "20% drop": 28.68, "35% drop": 17.86, "50% drop": 16.12},
+            {"Model": "stgcn_gat", "0% drop": 90.73, "10% drop": 52.73, "20% drop": 27.32, "35% drop": 19.17, "50% drop": 16.83},
+            {"Model": "stgcn_tam", "0% drop": 91.57, "10% drop": 51.00, "20% drop": 25.60, "35% drop": 17.27, "50% drop": 16.26},
+            {"Model": "stgcn_base", "0% drop": 91.29, "10% drop": 47.64, "20% drop": 25.96, "35% drop": 17.77, "50% drop": 16.10},
+        ],
+        "quant": quant_rows,
+        "track": load_table("ablation2_tracking_comparison.csv", [
+            {"Tracker": "High-Conf Only (conf>=0.60)", "Frames": 300, "Total Tracked Dets": 185, "Unique IDs": 3, "Avg ms/frame": 15.46, "Avg FPS": 64.7},
+            {"Tracker": "ByteTrack 2-Stage (conf>=0.10)", "Frames": 300, "Total Tracked Dets": 193, "Unique IDs": 3, "Avg ms/frame": 15.05, "Avg FPS": 66.4},
+        ]),
+        "plots": plots,
+    }
+
+
+@app.post("/api/predict-video")
+async def predict_video(
+    file: UploadFile | None = File(default=None),
+    use_sample: str = Form(default="true"),
+    sample_name: str = Form(default="people-detection.mp4"),
+    precision: str = Form(default="fp32"),
+    det_conf: float = Form(default=0.10),
+    max_frames: int = Form(default=180),
+):
+    if file is not None and file.filename:
+        in_path = OUT_VID_DIR / f"upload_{int(time.time())}_{Path(file.filename).name}"
+        in_path.write_bytes(await file.read())
+    elif use_sample.lower() == "true":
+        if sample_name == "end_to_end_demo.mp4" and (ROOT / "outputs" / "videos" / "end_to_end_demo.mp4").exists():
+            in_path = ROOT / "outputs" / "videos" / "end_to_end_demo.mp4"
+        elif SAMPLE_VIDEO_PATH.exists():
+            in_path = SAMPLE_VIDEO_PATH
+        else:
+            return JSONResponse({"error": "No built-in sample video found."}, status_code=400)
+    else:
+        return JSONResponse({"error": "No video uploaded and sample video disabled."}, status_code=400)
+
+    sess = get_action_session(precision)
+    if sess is None:
+        return JSONResponse({"error": "ST-GCN ONNX model missing in Google Drive backup."}, status_code=500)
+    in_name = sess.get_inputs()[0].name
+    pose = get_pose_model()
+    pose.predictor = None
+
+    cap = cv2.VideoCapture(str(in_path))
+    if not cap.isOpened():
+        return JSONResponse({"error": "Failed to decode video file."}, status_code=400)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    ts = int(time.time() * 1000)
+    raw_mp4 = OUT_VID_DIR / f"raw_{ts}.mp4"
+    final_mp4 = OUT_VID_DIR / f"out_{ts}.mp4"
+    writer = cv2.VideoWriter(str(raw_mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
+
+    buf_xy, buf_sc, last_lbl = {}, {}, {}
+    counts: Counter = Counter()
+    uids: set[int] = set()
+    s1_ms, all_ms = [], []
+    n = 0
+    limit = max(30, min(600, int(max_frames)))
+
+    while cap.isOpened() and n < limit:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        t0 = time.perf_counter()
+        res = pose.track(frame, persist=True, tracker="bytetrack.yaml", conf=float(det_conf), iou=0.5, verbose=False)[0]
+        s1_ms.append((time.perf_counter() - t0) * 1000.0)
+        if res.boxes is not None and res.boxes.id is not None and res.keypoints is not None:
+            for tid, box, xy, cf in zip(
+                res.boxes.id.int().cpu().numpy(),
+                res.boxes.xyxy.cpu().numpy(),
+                res.keypoints.xy.cpu().numpy(),
+                res.keypoints.conf.cpu().numpy(),
+            ):
+                tid = int(tid)
+                uids.add(tid)
+                buf_xy.setdefault(tid, deque(maxlen=WIN_SIZE)).append(xy)
+                buf_sc.setdefault(tid, deque(maxlen=WIN_SIZE)).append(cf)
+                if len(buf_xy[tid]) == WIN_SIZE:
+                    ten = preprocess_window(np.stack(buf_xy[tid]), np.stack(buf_sc[tid]))
+                    lg = sess.run(None, {in_name: ten})[0][0]
+                    pr = np.exp(lg - lg.max())
+                    pr /= pr.sum()
+                    c = int(pr.argmax())
+                    cname = CLASS_NAMES[c]
+                    last_lbl[tid] = f"{cname} ({pr[c]*100:.0f}%)"
+                    counts[cname] += 1
+                lbl = last_lbl.get(tid, "Collecting 30f...")
+                col = (220, 38, 38) if any(k in lbl for k in ("Falling", "Punching", "Kicking")) else (37, 99, 235)
+                draw_person(frame, box, xy, cf, tid, lbl, col)
+        all_ms.append((time.perf_counter() - t0) * 1000.0)
+        hud = f"Frame {n+1}/{limit} | IDs: {len(uids)} | {1000.0/max(all_ms[-1],1e-3):.1f} FPS"
+        cv2.rectangle(frame, (8, 8), (360, 38), (15, 23, 42), -1)
+        cv2.putText(frame, hud, (16, 29), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (56, 189, 248), 2, cv2.LINE_AA)
+        writer.write(frame)
+        n += 1
+
+    cap.release()
+    writer.release()
+    out_file = reencode_h264(raw_mp4, final_mp4)
+    avg_s1 = float(np.mean(s1_ms)) if s1_ms else 0.0
+    avg_all = float(np.mean(all_ms)) if all_ms else 0.0
+    total_preds = sum(counts.values())
+    actions = (
+        [{"Action Class": k, "Predictions": v, "Share (%)": round(100.0 * v / total_preds, 1)} for k, v in counts.most_common()]
+        if total_preds
+        else [{"Action Class": "No track reached 30 frames", "Predictions": 0, "Share (%)": 0.0}]
+    )
+    return {
+        "video_url": f"/videos/{out_file.name}",
+        "frames": n,
+        "unique_ids": len(uids),
+        "stage1_ms": round(avg_s1, 1),
+        "fps": round(1000.0 / max(avg_all, 1e-3), 1),
+        "actions": actions,
+    }
+
+
+@app.post("/api/predict-image")
+async def predict_image(
+    file: UploadFile = File(...),
+    det_conf: float = Form(default=0.25),
+):
+    buf = np.frombuffer(await file.read(), dtype=np.uint8)
+    bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    if bgr is None:
+        return JSONResponse({"error": "Invalid image file."}, status_code=400)
+    pose = get_pose_model()
+    t0 = time.perf_counter()
+    res = pose.predict(bgr, conf=float(det_conf), verbose=False)[0]
+    ms = (time.perf_counter() - t0) * 1000.0
+
+    persons = []
+    if res.boxes is not None and res.keypoints is not None:
+        for idx, (box, bcf, xy, cf) in enumerate(
+            zip(
+                res.boxes.xyxy.cpu().numpy(),
+                res.boxes.conf.cpu().numpy(),
+                res.keypoints.xy.cpu().numpy(),
+                res.keypoints.conf.cpu().numpy(),
+            ),
+            start=1,
+        ):
+            vk = int((cf >= CONF_KP_THR).sum())
+            draw_person(bgr, box, xy, cf, idx, f"conf {bcf:.2f} | {vk}/17 kps", (15, 118, 110))
+            persons.append({
+                "Person #": idx,
+                "Confidence": round(float(bcf), 3),
+                "Visible Keypoints": f"{vk} / 17",
+                "BBox (x1,y1,x2,y2)": str([int(v) for v in box]),
+            })
+    _, enc = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    b64 = base64.b64encode(enc.tobytes()).decode("ascii")
+    return {
+        "image_data": f"data:image/jpeg;base64,{b64}",
+        "count": len(persons),
+        "latency_ms": round(ms, 1),
+        "fps": round(1000.0 / max(ms, 1e-3), 1),
+        "persons": persons,
+    }
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8000, log_level="warning")

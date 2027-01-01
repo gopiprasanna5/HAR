@@ -1,0 +1,26 @@
+Model,Dropout (%),Top-1 Acc (%)
+stgcn_base,0,91.29
+stgcn_base,10,47.64
+stgcn_base,20,25.96
+stgcn_base,35,17.77
+stgcn_base,50,16.1
+stgcn_tam,0,91.57
+stgcn_tam,10,51.0
+stgcn_tam,20,25.6
+stgcn_tam,35,17.27
+stgcn_tam,50,16.26
+stgcn_gat,0,90.73
+stgcn_gat,10,52.73
+stgcn_gat,20,27.32
+stgcn_gat,35,19.17
+stgcn_gat,50,16.83
+stgcn_attn,0,91.57
+stgcn_attn,10,57.08
+stgcn_attn,20,28.68
+stgcn_attn,35,17.86
+stgcn_attn,50,16.12
+cnn_bilstm_tam,0,90.07
+cnn_bilstm_tam,10,70.48
+cnn_bilstm_tam,20,52.08
+cnn_bilstm_tam,35,25.96
+cnn_bilstm_tam,50,18.14

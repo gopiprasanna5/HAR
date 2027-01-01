@@ -1,0 +1,6 @@
+Model,Params (K),Top-1 Acc (%),Macro F1,Train Time (s),Checkpoint (MB)
+stgcn_attn,1327.1,91.57,0.9142,275.9,5.39
+stgcn_tam,1219.3,91.57,0.9141,202.0,4.95
+stgcn_base,1192.3,91.29,0.9115,180.7,4.84
+stgcn_gat,1300.1,90.73,0.9051,264.3,5.27
+cnn_bilstm_tam,728.1,90.07,0.8983,45.9,2.93
