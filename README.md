@@ -43,14 +43,14 @@ source .venv/bin/activate
 **CPU (default):**
 ```bash
 pip install --upgrade pip
-pip install fastapi uvicorn python-multipart ultralytics lapx onnxruntime opencv-python pandas numpy yt-dlp
+pip install fastapi uvicorn python-multipart ultralytics lapx onnxruntime opencv-python pandas numpy yt-dlp imageio-ffmpeg
 ```
 
 **NVIDIA CUDA GPU (optional):**
 Replace `onnxruntime` with `onnxruntime-gpu`:
 ```bash
 pip install --upgrade pip
-pip install fastapi uvicorn python-multipart ultralytics lapx onnxruntime-gpu opencv-python pandas numpy yt-dlp
+pip install fastapi uvicorn python-multipart ultralytics lapx onnxruntime-gpu opencv-python pandas numpy yt-dlp imageio-ffmpeg
 ```
 
 ### 4. *(Optional)* Install FFmpeg for inline H.264 video playback

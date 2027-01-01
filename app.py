@@ -7,6 +7,7 @@ serving a responsive Bootstrap 5 frontend.
 from __future__ import annotations
 
 import base64
+import shutil
 import subprocess
 import time
 import urllib.request
@@ -233,10 +234,29 @@ def download_youtube_video(url: str) -> tuple[Path, str]:
     raise RuntimeError("YouTube download completed, but the video file could not be located.")
 
 
+def get_ffmpeg_exe() -> str | None:
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
 def reencode_h264(src: Path, dst: Path) -> Path:
+    ffmpeg_exe = get_ffmpeg_exe()
+    if not ffmpeg_exe:
+        return src
     try:
         subprocess.run(
-            ["ffmpeg", "-y", "-i", str(src), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dst)],
+            [
+                ffmpeg_exe, "-y", "-i", str(src),
+                "-c:v", "libx264", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                str(dst),
+            ],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
         )
         return dst
