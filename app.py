@@ -632,41 +632,95 @@ HTML_PAGE = r"""<!DOCTYPE html>
             </div>
             <div id="imageStatsText" class="small fw-semibold text-muted mb-2"></div>
             <div class="table-responsive" id="imageTableWrap"></div>
+            <div id="liveImageChartWrap" class="mt-3 d-none">
+              <div class="border rounded p-3 bg-light">
+                <div class="small fw-bold text-secondary mb-2">Live Detection Confidence per Person</div>
+                <canvas id="imageConfChart" height="130"></canvas>
+              </div>
+            </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- RESULTS & PLOTS SECTION (hidden until a test case runs) -->
-    <section id="resultsSection" class="d-none">
-      <div class="card-modern p-4 mb-4">
-        <h4 class="section-title"><i class="bi bi-bar-chart-line me-2"></i>Experimental Results</h4>
-        <div class="row g-4">
-          <div class="col-lg-6">
-            <h6 class="fw-bold text-secondary mb-2">Phase 2 &mdash; Kinematic ML Baselines (104 Features)</h6>
-            <div class="table-responsive" id="tblML"></div>
+    <!-- LIVE PER-VIDEO ANALYTICS (generated dynamically from the video just processed) -->
+    <section id="liveAnalysisSection" class="mb-5 d-none">
+      <div class="card-modern p-4">
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+          <h4 class="section-title mb-0"><i class="bi bi-activity me-2"></i>Live Video Analysis</h4>
+          <span class="badge bg-success-subtle text-success border border-success-subtle" id="liveRunBadge">Generated from your video</span>
+        </div>
+
+        <div class="row g-4 mb-4">
+          <div class="col-lg-4">
+            <div class="border rounded p-3 h-100 bg-white">
+              <h6 class="fw-bold text-secondary mb-2">Action Distribution (This Video)</h6>
+              <div style="height:220px;"><canvas id="liveActionChart"></canvas></div>
+            </div>
           </div>
-          <div class="col-lg-6">
-            <h6 class="fw-bold text-secondary mb-2">Phase 3 &mdash; Deep Spatio-Temporal Models (25 Epochs)</h6>
-            <div class="table-responsive" id="tblDL"></div>
+          <div class="col-lg-4">
+            <div class="border rounded p-3 h-100 bg-white">
+              <h6 class="fw-bold text-secondary mb-2">Frame Latency (ms) &amp; FPS</h6>
+              <div style="height:220px;"><canvas id="liveSpeedChart"></canvas></div>
+            </div>
           </div>
-          <div class="col-lg-6">
-            <h6 class="fw-bold text-secondary mb-2">Ablation Study 3 &mdash; Keypoint Dropout Robustness (%)</h6>
-            <div class="table-responsive" id="tblOCC"></div>
+          <div class="col-lg-4">
+            <div class="border rounded p-3 h-100 bg-white">
+              <h6 class="fw-bold text-secondary mb-2">Active Tracked People per Frame</h6>
+              <div style="height:220px;"><canvas id="livePersonsChart"></canvas></div>
+            </div>
           </div>
-          <div class="col-lg-6">
-            <h6 class="fw-bold text-secondary mb-2">Phase 4 &mdash; Edge Export &amp; Quantization (ONNX &amp; TensorRT FP16)</h6>
-            <div class="table-responsive" id="tblQ"></div>
-          </div>
-          <div class="col-12">
-            <h6 class="fw-bold text-secondary mb-2">Ablation Study 2 &mdash; Tracking Comparison (people-detection.mp4, 300 frames)</h6>
-            <div class="table-responsive" id="tblTR"></div>
+        </div>
+
+        <h6 class="fw-bold text-secondary mb-2">Per-Person Track Summary (This Video)</h6>
+        <div class="table-responsive" id="liveTrackTableWrap"></div>
+      </div>
+    </section>
+
+    <!-- OFFLINE PRE-COMPUTED BENCHMARKS (clearly separated, collapsed by default) -->
+    <section id="offlineBenchmarksSection" class="mb-4">
+      <div class="accordion" id="offlineBenchmarkAccordion">
+        <div class="accordion-item card-modern border overflow-hidden">
+          <h2 class="accordion-header">
+            <button class="accordion-button collapsed fw-semibold text-secondary" type="button" data-bs-toggle="collapse" data-bs-target="#offlineBenchmarkBody">
+              <i class="bi bi-archive me-2"></i>
+              Offline Model Benchmark Summary (Pre-computed from NTU-60 Dataset &mdash; not from your video)
+            </button>
+          </h2>
+          <div id="offlineBenchmarkBody" class="accordion-collapse collapse" data-bs-parent="#offlineBenchmarkAccordion">
+            <div class="accordion-body">
+              <div class="alert alert-light border small text-muted mb-4">
+                <i class="bi bi-info-circle me-1"></i>
+                These tables and PNG plots come from offline training/evaluation on the labelled NTU-60 dataset (<code>logs/*.csv</code> and <code>outputs/plots/*.png</code>). They do <strong>not</strong> change when you run a custom video.
+              </div>
+              <div class="row g-4 mb-4">
+                <div class="col-lg-6">
+                  <h6 class="fw-bold text-secondary mb-2">Phase 2 &mdash; Kinematic ML Baselines (104 Features)</h6>
+                  <div class="table-responsive" id="tblML"></div>
+                </div>
+                <div class="col-lg-6">
+                  <h6 class="fw-bold text-secondary mb-2">Phase 3 &mdash; Deep Spatio-Temporal Models (25 Epochs)</h6>
+                  <div class="table-responsive" id="tblDL"></div>
+                </div>
+                <div class="col-lg-6">
+                  <h6 class="fw-bold text-secondary mb-2">Ablation Study 3 &mdash; Keypoint Dropout Robustness (%)</h6>
+                  <div class="table-responsive" id="tblOCC"></div>
+                </div>
+                <div class="col-lg-6">
+                  <h6 class="fw-bold text-secondary mb-2">Phase 4 &mdash; Edge Export &amp; Quantization (ONNX &amp; TensorRT FP16)</h6>
+                  <div class="table-responsive" id="tblQ"></div>
+                </div>
+                <div class="col-12">
+                  <h6 class="fw-bold text-secondary mb-2">Ablation Study 2 &mdash; Tracking Comparison (people-detection.mp4, 300 frames)</h6>
+                  <div class="table-responsive" id="tblTR"></div>
+                </div>
+              </div>
+              <h5 class="section-title mb-3"><i class="bi bi-graph-up me-2"></i>Saved Evaluation Plots</h5>
+              <div id="plotsContainer" class="d-flex flex-column gap-4"></div>
+            </div>
           </div>
         </div>
       </div>
-
-      <h4 class="section-title mb-3"><i class="bi bi-graph-up me-2"></i>Training &amp; Evaluation Plots (100% Full Width)</h4>
-      <div id="plotsContainer" class="d-flex flex-column gap-4"></div>
     </section>
 
   </main>
@@ -691,7 +745,99 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </footer>
 
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script>
+    const _liveCharts = {};
+    function setChart(id, config) {
+      if (_liveCharts[id]) { _liveCharts[id].destroy(); }
+      const canvas = document.getElementById(id);
+      if (canvas) { _liveCharts[id] = new Chart(canvas, config); }
+    }
+
+    function renderLiveVideoAnalytics(data) {
+      document.getElementById("liveAnalysisSection").classList.remove("d-none");
+      const badge = document.getElementById("liveRunBadge");
+      badge.textContent = `${data.frames} frames • ${data.unique_ids} track ID(s) • ${data.fps} FPS`;
+
+      const palette = ["#142847", "#0f766e", "#2563eb", "#dc2626", "#d97706", "#7c3aed"];
+      const actions = data.actions || [];
+      setChart("liveActionChart", {
+        type: "bar",
+        data: {
+          labels: actions.map(a => a["Action Class"]),
+          datasets: [{
+            label: "Predictions",
+            data: actions.map(a => a["Predictions"]),
+            backgroundColor: actions.map((_, i) => palette[i % palette.length]),
+            borderRadius: 6,
+          }],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { display: false } },
+          scales: { y: { beginAtZero: true, ticks: { precision: 0 } } },
+        },
+      });
+
+      const tl = data.timeline || [];
+      const fLabels = tl.map(p => `F${p.frame}`);
+      setChart("liveSpeedChart", {
+        type: "line",
+        data: {
+          labels: fLabels,
+          datasets: [
+            {
+              label: "Latency (ms)",
+              data: tl.map(p => p.ms),
+              borderColor: "#dc2626",
+              backgroundColor: "rgba(220,38,38,0.10)",
+              tension: 0.25,
+              pointRadius: 0,
+              yAxisID: "y",
+            },
+            {
+              label: "FPS",
+              data: tl.map(p => p.fps),
+              borderColor: "#0f766e",
+              tension: 0.25,
+              pointRadius: 0,
+              yAxisID: "y1",
+            },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: "index", intersect: false },
+          scales: {
+            y: { type: "linear", position: "left", beginAtZero: true, title: { display: true, text: "ms" } },
+            y1: { type: "linear", position: "right", beginAtZero: true, grid: { drawOnChartArea: false }, title: { display: true, text: "FPS" } },
+          },
+        },
+      });
+
+      setChart("livePersonsChart", {
+        type: "bar",
+        data: {
+          labels: fLabels,
+          datasets: [{
+            label: "Tracked People",
+            data: tl.map(p => p.persons),
+            backgroundColor: "#2563eb",
+            borderRadius: 3,
+          }],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { display: false } },
+          scales: { y: { beginAtZero: true, ticks: { precision: 0 } } },
+        },
+      });
+
+      renderTable("liveTrackTableWrap", data.per_track || []);
+    }
     // Radio mode toggle
     document.querySelectorAll('input[name="inputMode"]').forEach(el => {
       el.addEventListener("change", () => {
@@ -860,7 +1006,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         document.getElementById("videoDownloadWrap").classList.remove("d-none");
         document.getElementById("videoDownloadBtn").href = data.video_url;
         renderTable("videoTableWrap", data.actions);
-        document.getElementById("resultsSection").classList.remove("d-none");
+        renderLiveVideoAnalytics(data);
       } catch (err) {
         alertBox.innerHTML = `<div class="alert alert-danger py-2 small mb-0">${err.message}</div>`;
       } finally {
@@ -893,7 +1039,29 @@ HTML_PAGE = r"""<!DOCTYPE html>
         document.getElementById("imageStatsText").textContent =
           `Detected ${data.count} person(s) in ${data.latency_ms} ms (${data.fps} FPS) using YOLO11n-Pose.`;
         renderTable("imageTableWrap", data.persons);
-        document.getElementById("resultsSection").classList.remove("d-none");
+        const chartWrap = document.getElementById("liveImageChartWrap");
+        if (data.persons && data.persons.length) {
+          chartWrap.classList.remove("d-none");
+          setChart("imageConfChart", {
+            type: "bar",
+            data: {
+              labels: data.persons.map(p => `Person ${p["Person #"]}`),
+              datasets: [{
+                label: "Detection Confidence",
+                data: data.persons.map(p => p["Confidence"]),
+                backgroundColor: "#0f766e",
+                borderRadius: 6,
+              }],
+            },
+            options: {
+              responsive: true,
+              plugins: { legend: { display: false } },
+              scales: { y: { beginAtZero: true, max: 1.0 } },
+            },
+          });
+        } else {
+          chartWrap.classList.add("d-none");
+        }
       } catch (err) {
         alertBox.innerHTML = `<div class="alert alert-danger py-2 small mb-0">${err.message}</div>`;
       } finally {
@@ -983,7 +1151,11 @@ def _run_video_pipeline(
     final_mp4 = OUT_VID_DIR / f"out_{ts}.mp4"
     writer = cv2.VideoWriter(str(raw_mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
 
-    buf_xy, buf_sc, last_lbl, last_cls = {}, {}, {}, {}
+    buf_xy, buf_sc, last_lbl, last_cls, last_conf = {}, {}, {}, {}, {}
+    track_frames: Counter = Counter()
+    track_actions: dict[int, Counter] = {}
+    track_confs: dict[int, list[float]] = {}
+    timeline: list[dict] = []
     counts: Counter = Counter()
     uids: set[int] = set()
     s1_ms, all_ms = [], []
@@ -1002,15 +1174,19 @@ def _run_video_pipeline(
             imgsz=infer_sz, conf=float(det_conf), iou=0.5, verbose=False,
         )[0]
         s1_ms.append((time.perf_counter() - t0) * 1000.0)
+        active_persons = 0
         if res.boxes is not None and res.boxes.id is not None and res.keypoints is not None:
+            ids_np = res.boxes.id.int().cpu().numpy()
+            active_persons = len(ids_np)
             for tid, box, xy, cf in zip(
-                res.boxes.id.int().cpu().numpy(),
+                ids_np,
                 res.boxes.xyxy.cpu().numpy(),
                 res.keypoints.xy.cpu().numpy(),
                 res.keypoints.conf.cpu().numpy(),
             ):
                 tid = int(tid)
                 uids.add(tid)
+                track_frames[tid] += 1
                 buf_xy.setdefault(tid, deque(maxlen=WIN_SIZE)).append(xy)
                 buf_sc.setdefault(tid, deque(maxlen=WIN_SIZE)).append(cf)
                 if len(buf_xy[tid]) == WIN_SIZE:
@@ -1022,13 +1198,23 @@ def _run_video_pipeline(
                         c = int(pr.argmax())
                         cname = CLASS_NAMES[c]
                         last_cls[tid] = cname
+                        last_conf[tid] = float(pr[c])
                         last_lbl[tid] = f"{cname} ({pr[c]*100:.0f}%)"
                     counts[last_cls[tid]] += 1
+                    track_actions.setdefault(tid, Counter())[last_cls[tid]] += 1
+                    track_confs.setdefault(tid, []).append(last_conf[tid])
                 lbl = last_lbl.get(tid, "Collecting 30f...")
                 col = (220, 38, 38) if any(k in lbl for k in ("Falling", "Punching", "Kicking")) else (37, 99, 235)
                 draw_person(frame, box, xy, cf, tid, lbl, col)
-        all_ms.append((time.perf_counter() - t0) * 1000.0)
-        hud = f"Frame {n+1}/{limit} | IDs: {len(uids)} | {1000.0/max(all_ms[-1],1e-3):.1f} FPS"
+        frame_ms = (time.perf_counter() - t0) * 1000.0
+        all_ms.append(frame_ms)
+        timeline.append({
+            "frame": n + 1,
+            "ms": round(frame_ms, 1),
+            "fps": round(1000.0 / max(frame_ms, 1e-3), 1),
+            "persons": int(active_persons),
+        })
+        hud = f"Frame {n+1}/{limit} | IDs: {len(uids)} | {1000.0/max(frame_ms,1e-3):.1f} FPS"
         cv2.rectangle(frame, (8, 8), (360, 38), (15, 23, 42), -1)
         cv2.putText(frame, hud, (16, 29), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (56, 189, 248), 2, cv2.LINE_AA)
         writer.write(frame)
@@ -1050,6 +1236,18 @@ def _run_video_pipeline(
         if total_preds
         else [{"Action Class": "No track reached 30 frames", "Predictions": 0, "Share (%)": 0.0}]
     )
+    per_track = []
+    for tid in sorted(uids):
+        ac = track_actions.get(tid, Counter())
+        confs = track_confs.get(tid, [])
+        dom = ac.most_common(1)[0][0] if ac else "Insufficient frames (<30)"
+        per_track.append({
+            "Track ID": tid,
+            "Frames Seen": int(track_frames[tid]),
+            "Predictions": int(sum(ac.values())),
+            "Dominant Action": dom,
+            "Avg Confidence (%)": round(float(np.mean(confs)) * 100.0, 1) if confs else 0.0,
+        })
     return {
         "video_url": f"/videos/{out_file.name}",
         "source_title": source_title,
@@ -1058,6 +1256,8 @@ def _run_video_pipeline(
         "stage1_ms": round(avg_s1, 1),
         "fps": round(1000.0 / max(avg_all, 1e-3), 1),
         "actions": actions,
+        "per_track": per_track,
+        "timeline": timeline,
     }, 200
 
 
