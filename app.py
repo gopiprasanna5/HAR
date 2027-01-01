@@ -1,7 +1,7 @@
 """FastAPI + HTML/CSS/JS/Bootstrap 5 Web App for Multi-Person Action Recognition.
 
-Runs on Google Colab (Tesla T4 GPU), auto-restores trained models & plots from
-Google Drive, and serves a polished Bootstrap 5 frontend with zero Gradio bloat.
+Runs locally using pre-trained YOLO11n-Pose and Attention ST-GCN ONNX models,
+serving a responsive Bootstrap 5 frontend.
 """
 
 from __future__ import annotations
@@ -10,7 +10,6 @@ import base64
 import subprocess
 import time
 import urllib.request
-import zipfile
 from collections import Counter, deque
 from pathlib import Path
 
@@ -26,11 +25,9 @@ from fastapi.staticfiles import StaticFiles
 from ultralytics import YOLO
 
 # ---------------------------------------------------------------------------
-# Paths & Auto-Restore from Google Drive
+# Paths
 # ---------------------------------------------------------------------------
-SCRIPT_DIR = Path(__file__).resolve().parent
-ROOT = SCRIPT_DIR if (SCRIPT_DIR / "models").exists() else Path("/content/HAR_STGCN_Project")
-DRIVE_ZIP = Path("/content/drive/MyDrive/HAR_STGCN_Project_Results/HAR_STGCN_Light_Results.zip")
+ROOT = Path(__file__).resolve().parent
 APP_DIR = ROOT / "web_app"
 PLOTS_DIR = ROOT / "outputs" / "plots"
 OUT_VID_DIR = APP_DIR / "outputs"
@@ -66,10 +63,6 @@ def ensure_artifacts() -> bool:
     ROOT.mkdir(parents=True, exist_ok=True)
     SAMPLE_VIDEO_PATH.parent.mkdir(parents=True, exist_ok=True)
     onnx_fp32 = ROOT / "models" / "export" / "stgcn_attn_fp32.onnx"
-    if not onnx_fp32.exists() and DRIVE_ZIP.exists():
-        print(f"[RESTORE] Extracting {DRIVE_ZIP} ...", flush=True)
-        with zipfile.ZipFile(DRIVE_ZIP, "r") as zf:
-            zf.extractall(ROOT)
     if not SAMPLE_VIDEO_PATH.exists():
         try:
             req = urllib.request.Request(SAMPLE_VIDEO_URL, headers={"User-Agent": "Mozilla/5.0"})
@@ -864,7 +857,7 @@ async def predict_video(
 
     sess = get_action_session(precision)
     if sess is None:
-        return JSONResponse({"error": "ST-GCN ONNX model missing in Google Drive backup."}, status_code=500)
+        return JSONResponse({"error": "ST-GCN ONNX model missing in models/export/."}, status_code=500)
     in_name = sess.get_inputs()[0].name
     pose = get_pose_model()
     pose.predictor = None

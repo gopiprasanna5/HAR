@@ -1,139 +1,65 @@
-# Simple Commands to Run the Whole Project on Google Colab
+# Local Run Commands
 
-Follow these basic steps in order inside Google Colab.
-
----
-
-## Step 1: Turn On GPU
-In the top menu:
-**`Runtime` → `Change runtime type` → `T4 GPU` → `Save`**, then click **Connect**.
+Quick commands to set up and run the project locally.
 
 ---
 
-## Step 2: Check GPU & Install Packages
-```python
-!nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
-!pip install -q ultralytics lapx onnx onnxsim onnxruntime-gpu xgboost scikit-learn joblib seaborn tqdm tensorrt
+## 1. Clone the Repository
+```bash
+git clone https://github.com/gopiprasanna5/HAR.git
+cd HAR
 ```
 
----
+## 2. Create & Activate a Virtual Environment
 
-## Step 3: Mount Google Drive (Save & Load Everything)
-```python
-from google.colab import drive
-drive.mount('/content/drive')
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 ```
 
----
-
-## Step 4: Restore Your Saved Results & Models (Optional — Skip Re-training!)
-If you already ran training before, unzip your saved backup directly in Colab:
-```python
-!mkdir -p /content/HAR_STGCN_Project
-!unzip -o /content/drive/MyDrive/HAR_STGCN_Project_Results/HAR_STGCN_Light_Results.zip -d /content/HAR_STGCN_Project
-!ls -lh /content/HAR_STGCN_Project/models/export/
+**Linux / macOS:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
 ```
 
----
+## 3. Install Dependencies
 
-## Step 5: Run the Whole Project From Scratch (Phases 1 → 4)
-Upload `colab_full_pipeline.py` to `/content/` (via left **Files** icon → **Upload**), then run:
-```python
-!python -u /content/colab_full_pipeline.py
+**CPU:**
+```bash
+pip install --upgrade pip
+pip install fastapi uvicorn python-multipart ultralytics lapx onnxruntime opencv-python pandas numpy
 ```
 
-This single command automatically:
-1. Downloads `ntu60_2d.pkl` (public NTU-60 2D skeletons) & `people-detection.mp4`
-2. Preprocesses `(2, 30, 17)` skeleton windows (`Phase 1`)
-3. Trains ML baselines: SVM, Random Forest, XGBoost (`Phase 2`)
-4. Trains 5 deep models on T4 GPU: `stgcn_base`, `stgcn_tam`, `stgcn_gat`, `stgcn_attn`, `cnn_bilstm_tam` + Occlusion Ablation (`Phase 3`)
-5. Exports ONNX FP32, ONNX INT8, TensorRT FP16 engine, runs multi-person demo video & Tracking Ablation, writes `RESULTS_REPORT.md` (`Phase 4`)
-
----
-
-## Step 6: Run Individual Modular Phases (Alternative)
-If you upload/clone the `src/` folder into `/content/`:
-```python
-# Phase 1: Download & preprocess dataset
-!python -m src.preprocessing
-
-# Phase 2: Train ML baselines (SVM, RF, XGBoost)
-!python -m src.train_ml_baselines
-
-# Phase 3: Train 5 DL models + Study 3 occlusion ablation
-!python -m src.train_dl_models --epochs 25 --batch-size 64
-
-# Phase 4: Export ONNX + INT8 + benchmark
-!python -m src.export_and_benchmark
-
-# End-to-end demo video + Study 2 tracking ablation
-!python -m src.run_pipeline_demo
-
-# Build final markdown report
-!python -m src.generate_report
+**NVIDIA CUDA GPU (optional):**
+```bash
+pip install --upgrade pip
+pip install fastapi uvicorn python-multipart ultralytics lapx onnxruntime-gpu opencv-python pandas numpy
 ```
 
----
-
-## Step 7: Check Outputs & Results
-```python
-# Print final report
-!cat /content/HAR_STGCN_Project/RESULTS_REPORT.md
-
-# List saved models, CSV logs, plots, and demo video
-!ls -lh /content/HAR_STGCN_Project/models/dl/
-!ls -lh /content/HAR_STGCN_Project/models/export/
-!ls -lh /content/HAR_STGCN_Project/logs/
-!ls -lh /content/HAR_STGCN_Project/outputs/plots/
-!ls -lh /content/HAR_STGCN_Project/outputs/videos/
+## 4. Start the Web App
+```bash
+python -u app.py
 ```
 
----
-
-## Step 8: Show Demo Video & Plots Inside Colab
-```python
-from IPython.display import Image, display
-
-for img in [
-    "phase1_dataset_summary.png",
-    "phase2_best_ml_confusion.png",
-    "phase3_training_and_occlusion.png",
-    "phase3_best_dl_confusion.png",
-    "phase4_quantization_summary.png",
-]:
-    print(img)
-    display(Image(f"/content/HAR_STGCN_Project/outputs/plots/{img}"))
+Open in your browser:
+```text
+http://127.0.0.1:8000
 ```
 
----
-
-## Step 9: Back Up Results Back to Google Drive
-```python
-import shutil
-shutil.copy2(
-    "/content/HAR_STGCN_Light_Results.zip",
-    "/content/drive/MyDrive/HAR_STGCN_Project_Results/HAR_STGCN_Light_Results.zip",
-)
-print("Saved to Google Drive!")
+## 5. Quick CLI Pose Test on a Video or Image
+```bash
+yolo pose predict model=yolo11n-pose.pt source=data/raw_videos/people-detection.mp4 save=True
 ```
 
----
-
-## Quick One-Line Test on Your Own Video
-1. Upload your video (e.g., `my_video.mp4`) to `/content/HAR_STGCN_Project/data/raw_videos/`.
-2. Run:
-```python
-!yolo pose predict model=yolo11n-pose.pt source=/content/HAR_STGCN_Project/data/raw_videos/my_video.mp4 save=True
-```
-
----
-
-## Key Output Files
-| File | What it is |
+## 6. Key Local Files
+| Path | Description |
 | :--- | :--- |
-| `models/dl/stgcn_attn.pt` | Best PyTorch model (91.57% Acc, 0.9142 F1) |
-| `models/export/stgcn_attn_fp32.onnx` | Exported ONNX FP32 model (2.445 ms on T4) |
-| `models/export/stgcn_attn_int8.onnx` | Compact INT8 model (1.43 MB) |
-| `models/export/stgcn_attn_fp16.engine` | TensorRT FP16 engine (0.996 ms / 1,003.9 FPS on T4) |
-| `outputs/videos/end_to_end_demo.mp4` | Annotated multi-person demo video |
-| `RESULTS_REPORT.md` | Full summary table of all results |
+| `app.py` | Local FastAPI + Bootstrap 5 web application |
+| `yolo11n-pose.pt` | Stage 1 person detector & 17-keypoint pose model |
+| `models/dl/stgcn_attn.pt` | Attention ST-GCN PyTorch checkpoint |
+| `models/export/stgcn_attn_fp32.onnx` | ONNX FP32 action recognition model |
+| `models/export/stgcn_attn_int8.onnx` | Compact ONNX INT8 action recognition model |
+| `models/export/stgcn_attn_fp16.engine` | TensorRT FP16 engine (NVIDIA GPU) |
+| `outputs/videos/end_to_end_demo.mp4` | Pre-generated annotated demo video |

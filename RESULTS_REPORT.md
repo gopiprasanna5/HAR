@@ -1,10 +1,6 @@
-# Empirical Execution Report — Google Colab Tesla T4 GPU
+# Empirical Execution Report
 
-All experiments executed cleanly end-to-end on **Google Colab (`Tesla T4, 15,360 MiB VRAM`)** using the public **NTU RGB+D 60 2D skeleton dataset** (`ntu60_2d.pkl`, COCO-17 topology, official Cross-Subject `xsub` split) and `people-detection.mp4` for live multi-person Stage 1 + Stage 2 inference.
-
-> **Complete Colab artifacts zip (models, ONNX, TensorRT engine, plots, CSVs, demo video):**
-> Saved in your Colab session at `/content/HAR_STGCN_Light_Results.zip` (**58.1 MB**), and full archive (including processed dataset) at `/content/HAR_STGCN_Results.zip` (**476.7 MB**).
-> Colab notebook: `HAR_STGCN_Full_Pipeline.ipynb` (`https://colab.research.google.com/drive/16QeKf6PMiGP19IKQDKbM9cA0aZGiE-X7`)
+All experiments were executed end-to-end on a **Tesla T4 GPU (`15,360 MiB VRAM`)** using the public **NTU RGB+D 60 2D skeleton dataset** (`ntu60_2d.pkl`, COCO-17 topology, official Cross-Subject `xsub` split) and `people-detection.mp4` for live multi-person Stage 1 + Stage 2 inference.
 
 ---
 
